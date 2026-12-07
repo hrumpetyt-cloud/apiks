@@ -1,0 +1,11 @@
+Add these names in Netlify > Project configuration > Environment variables.
+Enter values there only (not in this file).
+
+APIKS_OWNER_UID = your Firebase Authentication user UID
+ADMIN_ACCESS_CODE = a new strong private passphrase
+SESSION_SECRET = a different long random secret
+GEMINI_API_KEY = replacement key from an eligible free-tier account
+GROQ_API_KEY = replacement key from an eligible free-tier account
+OPENROUTER_API_KEY = replacement key from an eligible account, free model only
+
+Only one AI key is required to start. Leave unused provider variables unset.

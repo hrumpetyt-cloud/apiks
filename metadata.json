@@ -1,0 +1,6 @@
+{
+  "name": "APIK's — Multi-AI Intelligence Platform",
+  "description": "Collective multi-agent AI operating system combining independent AI models into APIK's CORE.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
