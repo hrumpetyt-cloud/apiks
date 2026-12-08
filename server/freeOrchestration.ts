@@ -1,13 +1,14 @@
 import type { Response } from 'express';
 import { isProviderAvailable, resolveEffectiveEffort, sanitizePromptInput } from '../src/core/logic';
-import type { AIProviderConfig, AgentRoleId, CoreTask, CouncilMessage, ExecutionStageInfo, ExecutionSummary } from '../src/types/apiks';
-import { callProviderAdapter } from './adapters';
+import type { AIProviderConfig, AgentRoleId, CoreTask, CouncilMessage, ExecutionStageInfo, ExecutionSummary, ProviderRunUsage } from '../src/types/apiks';
+import { callProviderAdapter, ProviderHttpError } from './adapters';
 import { CORE_ROLES } from '../src/core/constants';
 import type { OrchestrateRequest } from './orchestrator';
 import { platformStore } from './store';
 
-const DEADLINE_MS = 22000;
-export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverrides?: unknown}, res: Response, signal: AbortSignal): Promise<void> {
+const DEADLINE_MS = 23000;
+const providerCooldowns = new Map<string,number>();
+export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverrides?: unknown; reviewDraft?: unknown; priorAgentIds?: unknown; skipProviderIds?: unknown}, res: Response, signal: AbortSignal): Promise<void> {
   const started = Date.now();
   const remaining = () => DEADLINE_MS - (Date.now() - started);
   const send = (event: string, data: unknown) => {
@@ -15,11 +16,14 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
   };
   const overrides = req.roleOverrides && typeof req.roleOverrides === 'object' && !Array.isArray(req.roleOverrides) ? req.roleOverrides as Record<string,unknown> : {};
   const allowedRoles = new Set(CORE_ROLES.map(r=>r.id));
+  const skipIds = new Set(Array.isArray(req.skipProviderIds) ? req.skipProviderIds.filter(x=>typeof x==='string').slice(0,20) : []);
+  const priorIds = new Set(Array.isArray(req.priorAgentIds) ? req.priorAgentIds.filter(x=>typeof x==='string').slice(0,20) : []);
+  const reviewDraft = typeof req.reviewDraft==='string' ? req.reviewDraft.slice(0,24000) : '';
   const eligible = platformStore.getProviders().map(p=>{
     const assigned = Object.prototype.hasOwnProperty.call(overrides,p.id) ? overrides[p.id] : undefined;
     const roles = Array.isArray(assigned) ? [...new Set(assigned.filter((r): r is AgentRoleId => typeof r==='string' && allowedRoles.has(r as AgentRoleId)))] : p.roles;
     return {...p,roles};
-  }).filter(p => isProviderAvailable(p) && p.capabilities.isFreeTier)
+  }).filter(p => isProviderAvailable(p) && p.capabilities.isFreeTier && !skipIds.has(p.id) && (providerCooldowns.get(p.id) ?? 0)<=Date.now())
     .sort((a,b) => b.capabilities.speedScore - a.capabilities.speedScore);
   const prompt = sanitizePromptInput(req.prompt);
   const requested = resolveEffectiveEffort(prompt, req.effort);
@@ -28,7 +32,8 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
   const tasks: CoreTask[] = [];
   const warnings: string[] = [];
   const used = new Set<string>();
-  let totalTokens = 0, totalCost = 0, redistributed = 0;
+  const usage: ProviderRunUsage[] = [];
+  let redistributed = 0;
   const stages: ExecutionStageInfo[] = [
     {id:'distributor',label:'CORE: Assigning work',role:'distributor',status:'pending'},
     {id:'workers',label:'Independent answers',role:'worker',status:'pending'},
@@ -36,50 +41,87 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
     {id:'connector',label:'Combining results',role:'connector',status:'pending'}
   ];
   const publish = () => send('stage_update',{stages,effectiveEffort:effective,isDemo:false});
-  const state = (p:AIProviderConfig, role:AgentRoleId, animation:string, currentTask:string, progress:number, responseTimeMs=0) =>
-    send('agent_state',{providerId:p.id,currentRole:role,animation,currentTask,progress,responseTimeMs,connected:animation!=='losing_connection'});
+  const state = (p:AIProviderConfig, role:AgentRoleId, animation:string, currentTask:string, progress:number, responseTimeMs=0,retryAt?:number) =>
+    send('agent_state',{providerId:p.id,currentRole:role,animation,currentTask,progress,responseTimeMs,retryAt,connected:animation!=='losing_connection'});
   const log = (p:AIProviderConfig, role:AgentRoleId, round:number, summary:string) => {
     const message:CouncilMessage={id:'cm-'+council.length+'-'+Date.now(),agentId:p.id,agentName:p.name,protocol:p.protocol,role,round,timestamp:new Date().toISOString(),summary,isDemo:false};
     council.push(message); send('council_message',message);
   };
   const attach = (req.attachments || []).slice(0,10).map(a => a.name+'\n'+(a.textContent || '').slice(0,2000)).join('\n');
   const input = prompt + (attach ? '\nAttached text:\n'+attach : '');
-  const instruction = 'Answer accurately and concisely in '+req.responseLanguage+'. Mode: '+req.mode+'. Do not claim to have searched the web or verified facts with tools you did not use. ' +
+  const instruction = (effective==='maximum' ? 'Answer thoroughly and accurately in ' : 'Answer accurately and concisely in ')+req.responseLanguage+'. Mode: '+req.mode+'. Do not claim to have searched the web or verified facts with tools you did not use. ' +
     (req.mode==='school' ? 'Explain at level '+(req.schoolGrade||'high school')+' with '+(req.schoolStyle||'detailed')+' explanations.' : '');
+  const tokenCap = effective==='maximum' ? 4096 : effective==='high' ? 3072 : effective==='medium' ? 2048 : effective==='instant' ? 512 : 1024;
+  const reasoning = effective==='maximum' || effective==='high' ? 'high' : effective==='medium' ? 'medium' : 'low';
   async function call(p:AIProviderConfig, role:AgentRoleId, system:string, user:string, maxMs:number) {
-    const ms=Math.min(maxMs,remaining()-500);
-    if(ms<500 || signal.aborted) throw new Error('Execution time budget exhausted.');
-    state(p,role,role==='connector' ? 'connecting_results' : role==='verifier' ? 'checking_info' : req.mode==='coding' ? 'coding' : 'thinking','Working',25);
-    send('network_particle',{id:'pt-'+p.id+'-'+role+'-'+Date.now(),fromId:'core',toId:p.id,label:role,kind:'task',timestamp:Date.now()});
-    const timeout = new AbortController();
-    const combined = AbortSignal.any([signal,timeout.signal]);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const result = await Promise.race([
-        callProviderAdapter({provider:p,systemPrompt:system,userPrompt:user,signal:combined}),
-        new Promise<never>((_,reject)=>{timer=setTimeout(()=>{timeout.abort();reject(new Error('Provider response timed out'));},ms);})
-      ]);
-      if(!result.text.trim()) throw new Error('Provider returned an empty answer');
-      used.add(p.id); totalTokens+=result.tokensUsed;totalCost+=result.estimatedCostUsd;
-      platformStore.recordProviderUsage(p.id,result.tokensUsed,result.estimatedCostUsd,result.latencyMs,true);
-      state(p,role,'finishing','Completed',100,result.latencyMs);
-      send('network_particle',{id:'result-'+p.id+'-'+role+'-'+Date.now(),fromId:p.id,toId:'core',label:role,kind:'result',timestamp:Date.now()});
-      return result.text;
-    } catch(e) {
-      const raw=e instanceof Error?e.message:'Request failed';
-      const code=raw.match(/HTTP\s+(\d{3})/i)?.[1];
-      const detail=combined.aborted ? 'request timed out or was cancelled' : code ? 'HTTP '+code : 'provider rejected request or returned no answer';
-      warnings.push(p.name+': '+detail);
-      platformStore.recordProviderUsage(p.id,0,0,0,false);
-      state(p,role,'losing_connection',detail,0);
-      throw new Error(p.name+': '+detail);
-    } finally { if(timer!==undefined) clearTimeout(timer); }
+    const stopAt=Date.now()+Math.min(maxMs,remaining()-800);
+    let lastDetail='Request failed';
+    for(let attempt=0;attempt<2;attempt++){
+      const left=Math.min(stopAt-Date.now(),remaining()-800);
+      if(left<1000 || signal.aborted) break;
+      const ms=attempt===0 && left>7000 ? Math.floor(left*0.72) : left;
+      const begin=Date.now();
+      const cooldown=providerCooldowns.get(p.id) ?? 0;
+      if(cooldown>begin) throw new Error(p.name+': cooldown active');
+      state(p,role,attempt>0?'recovering':role==='connector'?'connecting_results':role==='verifier'?'checking_info':req.mode==='coding'?'coding':'thinking',attempt>0?'Retrying request':'Working',25);
+      send('network_particle',{id:'pt-'+p.id+'-'+role+'-'+Date.now(),fromId:'core',toId:p.id,label:role,kind:'task',timestamp:Date.now()});
+      const timeout=new AbortController();
+      const combined=AbortSignal.any([signal,timeout.signal]);
+      const timer=setTimeout(()=>timeout.abort(),ms);
+      let recorded=false;
+      try{
+        const result=await callProviderAdapter({provider:p,systemPrompt:system,userPrompt:user,signal:combined,maxOutputTokens:tokenCap,reasoningEffort:reasoning});
+        const ok=!!result.text.trim();
+        const entry:ProviderRunUsage={providerId:p.id,providerName:p.name,model:result.modelUsed||p.modelId,status:ok?'success':'error',tokens:result.tokensUsed,tokenSource:result.tokensReported?'reported':'estimated',estimatedCostUsd:result.estimatedCostUsd,actualCostUsd:result.actualCostUsd??null,latencyMs:result.latencyMs};
+        if(result.inputTokens!==undefined) entry.inputTokens=result.inputTokens;
+        if(result.outputTokens!==undefined) entry.outputTokens=result.outputTokens;
+        if(!ok) entry.error='Empty answer';
+        usage.push(entry);
+        platformStore.recordProviderUsage(p.id,result.tokensUsed,result.estimatedCostUsd,result.latencyMs,ok);
+        recorded=true;
+        if(!ok) throw new Error('Empty answer');
+        used.add(p.id);
+        providerCooldowns.delete(p.id);
+        state(p,role,'finishing','Completed',100,result.latencyMs);
+        send('network_particle',{id:'result-'+p.id+'-'+role+'-'+Date.now(),fromId:p.id,toId:'core',label:role,kind:'result',timestamp:Date.now()});
+        return result.text;
+      }catch(e){
+        const status=e instanceof ProviderHttpError?e.status:undefined;
+        const timedOut=timeout.signal.aborted;
+        lastDetail=signal.aborted?'Cancelled':timedOut?'Request timed out':status?'HTTP '+status:'Network or empty-response error';
+        if(!recorded){
+          usage.push({providerId:p.id,providerName:p.name,model:p.modelId,status:'error',tokens:null,tokenSource:'unknown',estimatedCostUsd:null,actualCostUsd:null,latencyMs:Date.now()-begin,error:lastDetail});
+          platformStore.recordProviderUsage(p.id,0,0,Date.now()-begin,false);
+        }
+        const transient=!signal.aborted && (timedOut || status===408 || status===429 || (status!==undefined && status>=500) || status===undefined);
+        const retryDelay=status===429?(e instanceof ProviderHttpError?e.retryAfterMs??60000:60000):e instanceof ProviderHttpError?e.retryAfterMs??700:700;
+        const retryAt=transient?Date.now()+retryDelay:undefined;
+        if(retryAt!==undefined) providerCooldowns.set(p.id,retryAt);
+        const canRetry=transient&&attempt===0&&Math.min(stopAt-Date.now(),remaining()-800)>retryDelay+1500;
+        if(canRetry){
+          state(p,role,'recovering',lastDetail+'; retrying',0,0,retryAt);
+          redistributed++;
+          await new Promise(resolve=>setTimeout(resolve,retryDelay));
+          continue;
+        }
+        state(p,role,'losing_connection',lastDetail,0,Date.now()-begin,retryAt);
+        break;
+      }finally{clearTimeout(timer);}
+    }
+    warnings.push(p.name+': '+lastDetail);
+    throw new Error(p.name+': '+lastDetail);
+  }
+  function makeSummary():ExecutionSummary {
+    for(const s of stages) if(s.status==='pending'||s.status==='active') s.status='skipped';
+    const reportedTokens=usage.reduce((n,u)=>n+(u.tokenSource==='reported'?(u.tokens??0):0),0);
+    const estimatedTokens=usage.reduce((n,u)=>n+(u.tokenSource==='estimated'?(u.tokens??0):0),0);
+    const actualCostUsd=usage.length>0&&usage.every(u=>u.actualCostUsd!==null)?usage.reduce((n,u)=>n+(u.actualCostUsd??0),0):null;
+    return {runId:req.runId,isDemo:false,mode:req.mode,effort:effective,budgetStrategy:'free_only',stages,tasks,totalTokens:reportedTokens+estimatedTokens,reportedTokens,estimatedTokens,usage,successfulProviderIds:[...used],estimatedCostUsd:usage.reduce((n,u)=>n+(u.estimatedCostUsd??0),0),actualCostUsd,durationMs:Date.now()-started,disagreementsResolved:0,redistributedTasks:redistributed,activeAgentCount:used.size,warnings};
   }
   function finish(answer:string) {
-    for(const s of stages) if(s.status==='pending'||s.status==='active') s.status='skipped';
+    const summary=makeSummary();
     publish();
-    const summary:ExecutionSummary={runId:req.runId,isDemo:false,mode:req.mode,effort:effective,budgetStrategy:'free_only',stages,tasks,totalTokens,estimatedCostUsd:totalCost,actualCostUsd:null,durationMs:Date.now()-started,disagreementsResolved:0,redistributedTasks:redistributed,activeAgentCount:used.size,warnings};
-    send('providers_refresh',platformStore.getProviders());
+    send('providers_refresh',platformStore.getProviders().map(p=>({...p,secretRef:p.secretRef.startsWith('env:')?p.secretRef:'vault:••••'})));
     send('token_chunk',{text:answer});
     send('complete',{finalAnswer:answer,councilLog:council,summary});
     res.end();
@@ -87,6 +129,22 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
   try {
     if(!eligible.length) throw new Error('No eligible free AI provider is configured.');
     stages[0].status='done';stages[0].detail='Time-bounded free hosting pipeline';stages[1].status='active';publish();
+    if(reviewDraft){
+      stages[1].status='skipped';
+      stages[2].status='active';stages[2].label='Maximum: final independent review';publish();
+      const ranked=eligible.slice().sort((a,b)=>Number(priorIds.has(a.id))-Number(priorIds.has(b.id)) || Number(b.roles.includes('verifier'))-Number(a.roles.includes('verifier')) || b.capabilities.speedScore-a.capabilities.speedScore);
+      for(const p of ranked){
+        if(remaining()<2000||signal.aborted)break;
+        try{
+          const answer=await call(p,'verifier',instruction+' Review the draft against the original request. Correct mistakes, improve completeness, preserve working code and return the full revised answer, not merely review notes.',input+'\n\nDraft to review:\n'+reviewDraft,Math.min(14000,remaining()-800));
+          log(p,'verifier',4,'Reviewed and revised the draft: '+answer.slice(0,1000));
+          stages[2].status='done';stages[2].agentName=p.name;stages[2].detail=priorIds.has(p.id)?'Additional self-review':'Review by an additional provider';
+          stages[3].status='done';stages[3].label='Maximum: revised answer';
+          finish(answer);return;
+        }catch{redistributed++;}
+      }
+      throw new Error('Additional review failed. '+warnings.join('; '));
+    }
     if(effective==='instant') {
       for(const p of eligible) {
         try {
@@ -101,10 +159,10 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
     const getWorkerRole=(p:AIProviderConfig):AgentRoleId=>p.roles.find(r=>!reservedRoles.includes(r)) || p.roles[0] || 'worker';
     const answers=await Promise.all(workers.map(async(p,i)=>{
       const role=getWorkerRole(p);
-      const task:CoreTask={taskId:'task-'+(i+1),title:'Independent '+role.replace(/_/g,' ')+' analysis',assignedAgentId:p.id,assignedRole:role,dependencies:[],expectedOutput:'An independent answer and concise evidence',status:'running',budget:{maxTokens:1024,maxCostUsd:0,timeoutMs:11000}};
+      const task:CoreTask={taskId:'task-'+(i+1),title:'Independent '+role.replace(/_/g,' ')+' analysis',assignedAgentId:p.id,assignedRole:role,dependencies:[],expectedOutput:'An independent answer and concise evidence',status:'running',budget:{maxTokens:tokenCap,maxCostUsd:0,timeoutMs:effective==='maximum'?15000:11000}};
       tasks.push(task);send('task_update',{tasks});
       try{
-        const answer=await call(p,role,instruction+' Your assigned role is '+role+'. '+(CORE_ROLES.find(r=>r.id===role)?.description||'')+' Give an independent answer with relevant evidence.',input,11000);
+        const answer=await call(p,role,instruction+' Your assigned role is '+role+'. '+(CORE_ROLES.find(r=>r.id===role)?.description||'')+' Give an independent answer with relevant evidence.',input,effective==='maximum'?15000:11000);
         task.status='completed';task.result=answer;log(p,role,1,answer.slice(0,1200));return {p,answer};
       }catch(e){task.status='failed';task.error=e instanceof Error?e.message:'Request failed';return null;}
       finally{send('task_update',{tasks});}
@@ -133,6 +191,6 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
     warnings.push('Synthesis did not finish within the hosting deadline; independent results are shown without a final consensus.');
     finish('**Independent answers (final synthesis unavailable)**\n\n'+findings);
   }catch(e){
-    if(!res.writableEnded){send('providers_refresh',platformStore.getProviders());send('error_event',{message:e instanceof Error?e.message:'Execution failed.',aborted:signal.aborted});res.end();}
+    if(!res.writableEnded){for(const s of stages)if(s.status==='active')s.status='error';const summary=makeSummary();publish();send('providers_refresh',platformStore.getProviders().map(p=>({...p,secretRef:p.secretRef.startsWith('env:')?p.secretRef:'vault:••••'})));send('error_event',{message:e instanceof Error?e.message:'Execution failed.',aborted:signal.aborted,summary});res.end();}
   }
 }
