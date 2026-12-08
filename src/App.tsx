@@ -218,6 +218,22 @@ export default function App() {
     { id: 'judge', label: 'Judge: Final decision', role: 'judge', status: 'pending' },
   ]);
   const [runtimeMap, setRuntimeMap] = useState<Record<string, AgentRuntimeState>>({});
+  const [liveSummary,setLiveSummary] = useState<ExecutionSummary | undefined>();
+  useEffect(()=>{
+    const timer=window.setInterval(()=>{
+      setRuntimeMap(prev=>{
+        let next=prev;
+        for(const [id,r] of Object.entries(prev)){
+          if(r.animation==='losing_connection' && r.retryAt && r.retryAt<=Date.now()){
+            if(next===prev)next={...prev};
+            next[id]={...r,animation:'idle',currentTask:'Cooldown ended — ready to retry',connected:false,retryAt:undefined,progress:0};
+          }
+        }
+        return next;
+      });
+    },1000);
+    return ()=>window.clearInterval(timer);
+  },[]);
   const [particles, setParticles] = useState<NetworkParticleEvent[]>([]);
   const [completionWaveKey, setCompletionWaveKey] = useState(0);
   const [codingFilesOverride, setCodingFilesOverride] = useState<Record<string, string> | undefined>(
@@ -234,9 +250,28 @@ export default function App() {
       setRoleOverrides(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
     } catch { setRoleOverrides({}); }
   }, [user?.uid]);
-  const displayedProviders = useMemo(() => providers.map(p => ({
-    ...p, roles: Array.isArray(roleOverrides[p.id]) ? roleOverrides[p.id] : p.roles
-  })), [providers, roleOverrides]);
+  const usageHistory=useMemo(()=>{
+    const seen=new Set<string>();
+    const records: {at:Date; usage:NonNullable<ExecutionSummary['usage']>}[]=[];
+    for(const chat of chats)for(const m of chat.messages){
+      const s=m.executionSummary;
+      if(!s||s.isDemo||!Array.isArray(s.usage)||seen.has(s.runId))continue;
+      seen.add(s.runId); records.push({at:new Date(m.createdAt),usage:s.usage});
+    }
+    const now=new Date();
+    const daily=records.filter(r=>r.at.toDateString()===now.toDateString()).flatMap(r=>r.usage);
+    const monthly=records.filter(r=>r.at.getFullYear()===now.getFullYear()&&r.at.getMonth()===now.getMonth()).flatMap(r=>r.usage);
+    return {daily,monthly,all:records.flatMap(r=>r.usage)};
+  },[chats]);
+  const displayedProviders=useMemo(()=>providers.map(p=>{
+    const all=usageHistory.all.filter(u=>u.providerId===p.id);
+    const daily=usageHistory.daily.filter(u=>u.providerId===p.id);
+    const monthly=usageHistory.monthly.filter(u=>u.providerId===p.id);
+    const tracked=all.length>0;
+    return {...p,roles:Array.isArray(roleOverrides[p.id])?roleOverrides[p.id]:p.roles,
+      quota:{...p.quota,...(tracked&&p.quota.quotaSource==='unknown'?{rpdUsed:daily.length,tpdUsed:daily.reduce((n,u)=>n+(u.tokens??0),0),monthlySpentUsd:monthly.reduce((n,u)=>n+(u.estimatedCostUsd??0),0)}:{})},
+      stats:tracked?{...p.stats,successfulTasks:all.filter(u=>u.status==='success').length,failedTasks:all.filter(u=>u.status==='error').length,totalTokens:all.reduce((n,u)=>n+(u.tokens??0),0),avgResponseTimeMs:Math.round(all.reduce((n,u)=>n+u.latencyMs,0)/all.length)}:p.stats};
+  }),[providers,roleOverrides,usageHistory]);
   const saveRoles = (id: string, roles: AgentRoleId[]) => {
     if (!user || isRunning) return;
     const valid = roles.filter(r => CORE_ROLES.some(def => def.id === r));
@@ -489,25 +524,31 @@ export default function App() {
   };
 
   const stopOrchestration = async () => {
-    if (activeRunId) {
-      await apiFetch(`/api/orchestrate/stop/${activeRunId}`, { method: 'POST' }).catch(() => {});
-    }
     abortControllerRef.current?.abort();
-    setIsRunning(false);
-    setActiveRunId(null);
+    if(activeRunId) void apiFetch(`/api/orchestrate/stop/${activeRunId}`, {method:'POST'}).catch(()=>{});
   };
 
   const executePrompt = async (promptText: string, modeOverride?: OperatingMode) => {
     if (!promptText.trim() || isRunning) return;
     const runMode = modeOverride || mode;
-    const runId = `run-${Date.now()}`;
+    const runStarted=Date.now();
+    const runId = `run-${runStarted}`;
+    setLiveSummary(undefined);
     setActiveRunId(runId);
     setIsRunning(true);
     setStreamingText('');
     setLiveCouncil([]);
     setLiveTasks([]);
     setActiveTab('final');
-    setRuntimeMap(Object.fromEntries(displayedProviders.filter(p => isProviderAvailable(p) && p.capabilities.isFreeTier).map(p => [p.id, {providerId:p.id, animation:'waiting' as const, currentTask:'Waiting for backend',progress:0,responseTimeMs:0,connected:true}])));
+    const retryTimes=new Map<string,number>();
+    for(const [id,r] of Object.entries(runtimeMap))if(r.retryAt&&r.retryAt>Date.now())retryTimes.set(id,r.retryAt);
+    const skipProviders=()=>[...retryTimes.entries()].filter(([,at])=>at>Date.now()).map(([id])=>id);
+    setRuntimeMap(Object.fromEntries(displayedProviders.filter(p=>isProviderAvailable(p)&&p.capabilities.isFreeTier).map(p=>[p.id,retryTimes.has(p.id)?runtimeMap[p.id]:{providerId:p.id,animation:'waiting' as const,currentTask:'Waiting for backend',progress:0,responseTimeMs:0,connected:false}])));
+    const applyAgentState=(payload:AgentRuntimeState)=>{
+      if(payload.retryAt&&payload.retryAt>Date.now())retryTimes.set(payload.providerId,payload.retryAt);
+      else if(payload.animation==='finishing')retryTimes.delete(payload.providerId);
+      setRuntimeMap(prev=>({...prev,[payload.providerId]:{...payload,connected:payload.animation==='finishing'}}));
+    };
     
     const targetChat = activeChat || INITIAL_CHATS[0];
     const userMsg: ChatMessage = {
@@ -541,27 +582,9 @@ export default function App() {
     let finalAnswerAcc = '';
     const councilAcc: CouncilMessage[] = [];
 
+    const baseRequest={runId,prompt:promptText.trim(),mode:runMode,effort,responseLanguage:resolvedResponseLang,schoolGrade,schoolStyle,roleOverrides,attachments:userMsg.attachments?.map(a=>({name:a.name,mimeType:a.mimeType,textContent:a.textContent}))};
     try {
-      const res = await apiFetch('/api/orchestrate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          runId,
-          prompt: promptText.trim(),
-          mode: runMode,
-          effort,
-          responseLanguage: resolvedResponseLang,
-          schoolGrade,
-          schoolStyle,
-          roleOverrides,
-          attachments: userMsg.attachments?.map((a) => ({
-            name: a.name,
-            mimeType: a.mimeType,
-            textContent: a.textContent,
-          })),
-        }),
-        signal: ctrl.signal,
-      });
+      const res=await apiFetch('/api/orchestrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...baseRequest,skipProviderIds:skipProviders()}),signal:ctrl.signal});
 
       const ct = res.headers.get('content-type') || '';
       if (!res.ok || !res.body || !ct.includes('text/event-stream')) {
@@ -612,8 +635,8 @@ export default function App() {
             tasks: [],
             totalTokens: 0,
             estimatedCostUsd: 0,
-            actualCostUsd: 0,
-            durationMs: 120,
+            actualCostUsd: null,
+            durationMs: Date.now()-runStarted,
             disagreementsResolved: 0,
             redistributedTasks: 0,
             activeAgentCount: 0,
@@ -711,18 +734,7 @@ export default function App() {
           if (eventType === 'stage_update') {
             setLiveStages(payload.stages);
           } else if (eventType === 'agent_state') {
-            setRuntimeMap((prev) => ({
-              ...prev,
-              [payload.providerId]: {
-                providerId: payload.providerId,
-                animation: payload.animation,
-                currentRole: payload.currentRole,
-                currentTask: payload.currentTask,
-                progress: payload.progress,
-                responseTimeMs: payload.responseTimeMs,
-                connected: payload.connected !== false && payload.animation !== 'losing_connection',
-              },
-            }));
+            applyAgentState(payload);
           } else if (eventType === 'network_particle') {
             setParticles((prev) => [...prev.slice(-14), payload]);
             setTimeout(() => {
@@ -760,19 +772,65 @@ export default function App() {
                     role: 'assistant',
                     content: errText,
                     createdAt: new Date().toISOString(),
-                    councilLog: [],
+                    councilLog: councilAcc,
+                    ...(payload.summary?{executionSummary:payload.summary}:{}),
                   },
                 ],
               });
+              if(payload.summary)setLiveSummary(payload.summary);
             }
           } else if (eventType === 'complete') {
-            const summary: ExecutionSummary = payload.summary;
+            let summary:ExecutionSummary=payload.summary;
+            let answer=payload.finalAnswer||finalAnswerAcc;
+            let combinedCouncil:CouncilMessage[]=payload.councilLog||councilAcc;
+            setLiveSummary(summary);
+            if(summary.effort==='maximum'&&!summary.isDemo&&summary.activeAgentCount>0&&answer.trim()&&!ctrl.signal.aborted){
+              const reviewId=runId+'-review';
+              setActiveRunId(reviewId);
+              setLiveStages([...summary.stages,{id:'max-review',label:'Maximum: second verification pass',role:'verifier',status:'active'}]);
+              setStreamingText(answer+'\n\n---\nMaximum mode: reviewing draft…');
+              try{
+                const reviewRes=await apiFetch('/api/orchestrate',{method:'POST',headers:{'Content-Type':'application/json'},signal:ctrl.signal,body:JSON.stringify({...baseRequest,runId:reviewId,effort:'maximum',reviewDraft:answer,priorAgentIds:summary.successfulProviderIds||[],skipProviderIds:skipProviders()})});
+                if(!reviewRes.ok||!(reviewRes.headers.get('content-type')||'').includes('text/event-stream'))throw Error('Second pass HTTP '+reviewRes.status);
+                const body=await reviewRes.text();
+                let extra:ExecutionSummary|undefined;
+                let revised='';
+                let reviewError='';
+                const secondCouncil:CouncilMessage[]=[];
+                for(const frame of body.split('\n\n')){
+                  const event=frame.match(/^event:\s*(.+)$/m)?.[1]?.trim();
+                  const raw=frame.match(/^data:\s*(.+)$/m)?.[1];
+                  if(!event||!raw)continue;
+                  const data=JSON.parse(raw);
+                  if(event==='agent_state')applyAgentState(data);
+                  else if(event==='providers_refresh')setProviders(data);
+                  else if(event==='council_message')secondCouncil.push({...data,id:'review-'+data.id});
+                  else if(event==='stage_update')setLiveStages([...summary.stages,...data.stages.map((s:ExecutionStageInfo)=>({...s,id:'review-'+s.id}))]);
+                  else if(event==='complete'){extra=data.summary;revised=data.finalAnswer||'';}
+                  else if(event==='error_event'){extra=data.summary;reviewError=data.message||'Second verification failed.';}
+                }
+                if(extra){
+                  const ids=[...new Set([...(summary.successfulProviderIds||[]),...(extra.successfulProviderIds||[])])];
+                  summary={...summary,stages:[...summary.stages,...extra.stages.map(s=>({...s,id:'review-'+s.id}))],tasks:[...summary.tasks,...extra.tasks.map(t=>({...t,taskId:'review-'+t.taskId}))],usage:[...(summary.usage||[]),...(extra.usage||[])],reportedTokens:(summary.reportedTokens||0)+(extra.reportedTokens||0),estimatedTokens:(summary.estimatedTokens||0)+(extra.estimatedTokens||0),totalTokens:summary.totalTokens+extra.totalTokens,estimatedCostUsd:summary.estimatedCostUsd+extra.estimatedCostUsd,actualCostUsd:summary.actualCostUsd===null||extra.actualCostUsd===null?null:summary.actualCostUsd+extra.actualCostUsd,successfulProviderIds:ids,activeAgentCount:ids.length,redistributedTasks:summary.redistributedTasks+extra.redistributedTasks,warnings:[...summary.warnings,...extra.warnings]};
+                }
+                combinedCouncil=[...combinedCouncil,...secondCouncil];
+                if(revised.trim()&&!reviewError)answer=revised;
+                else summary={...summary,warnings:[...summary.warnings,reviewError||'Second review did not return a revised answer. Original answer retained.']};
+              }catch(err){
+                const detail=ctrl.signal.aborted?'Second review cancelled; draft retained.':(err instanceof Error?err.message:'Second review unavailable')+'; draft retained.';
+                summary={...summary,warnings:[...summary.warnings,detail],actualCostUsd:null,stages:[...summary.stages,{id:'max-review',label:'Maximum: second verification pass',role:'verifier',status:'error',detail}]};
+              }
+            }
+            summary={...summary,durationMs:Date.now()-runStarted};
+            setLiveSummary(summary);
+            setLiveStages(summary.stages);
+            setStreamingText(answer);
             const assistantMsg: ChatMessage = {
               id: `msg-a-${Date.now()}`,
               role: 'assistant',
-              content: payload.finalAnswer || finalAnswerAcc,
+              content: answer,
               createdAt: new Date().toISOString(),
-              councilLog: payload.councilLog || councilAcc,
+              councilLog: combinedCouncil,
               executionSummary: summary,
             };
             const finalChat: ChatConversation = {
@@ -783,7 +841,6 @@ export default function App() {
             updateChatAndSync(finalChat);
             setLiveCouncil(assistantMsg.councilLog || []);
             setLiveTasks(summary.tasks || []);
-            fetchBootstrap();
           }
         }
       }
@@ -792,6 +849,7 @@ export default function App() {
         addNotification(err instanceof Error ? err.message : 'Stream disconnected.');
       }
     } finally {
+      setRuntimeMap(prev=>Object.fromEntries(Object.entries(prev).map(([id,r])=>[id,['waiting','thinking','coding','checking_info','connecting_results','recovering'].includes(r.animation)?{...r,animation:'idle' as const,currentTask:'Ready for another request',connected:false,progress:0}:r])));
       setIsRunning(false);
       setActiveRunId(null);
     }
@@ -811,7 +869,8 @@ export default function App() {
   }, [chats, searchQuery]);
 
   const activeProvidersCount = providers.filter(isProviderAvailable).length;
-  const totalDailyUsed = providers.reduce((s, p) => s + p.quota.rpdUsed, 0);
+  const totalDailyUsed = usageHistory.daily.length;
+  const dailyTokens = usageHistory.daily.reduce((n,u)=>n+(u.tokens??0),0);
   const totalDailyLimit = providers.reduce((s, p) => s + p.quota.rpdLimit, 0);
   const dailyUsagePct =
     totalDailyLimit > 0 ? Math.min(100, Math.round((totalDailyUsed / totalDailyLimit) * 100)) : null;
@@ -1038,9 +1097,9 @@ export default function App() {
           />
         ) : activeNav === 'statistics' ? (
           <StatisticsView
-            providers={providers}
-            dailySpendUsd={spendTotals.dailySpendUsd}
-            monthlySpendUsd={spendTotals.monthlySpendUsd}
+            providers={displayedProviders}
+            dailySpendUsd={usageHistory.daily.reduce((n,u)=>n+(u.estimatedCostUsd??0),0)}
+            monthlySpendUsd={usageHistory.monthly.reduce((n,u)=>n+(u.estimatedCostUsd??0),0)}
           />
         ) : (
           /* CHAT & CORE COMMAND CENTER (Full HD Apple Pro Max 3-Column Layout) */
@@ -1264,9 +1323,7 @@ export default function App() {
                           ? 100
                           : dailyUsagePct !== null
                             ? dailyUsagePct
-                            : totalDailyUsed > 0
-                              ? 100
-                              : 0
+                            : 0
                       }%`,
                     }}
                   />
@@ -1276,7 +1333,7 @@ export default function App() {
                     ? t('error_no_key', 'ERROR · No API Key')
                     : totalDailyLimit > 0
                       ? `${totalDailyUsed.toLocaleString()} / ${totalDailyLimit.toLocaleString()} reqs`
-                      : `${totalDailyUsed.toLocaleString()} reqs · ${activeProvidersCount} LIVE`}
+                      : `${totalDailyUsed.toLocaleString()} attempts · ${dailyTokens.toLocaleString()} known/est. tokens`}
                 </div>
               </div>
             </aside>
@@ -1303,6 +1360,7 @@ export default function App() {
                 onExpand={() => setChatExpanded(v => !v)}
                 streamingText={streamingText}
                 lastAssistantMessage={lastAssistantMessage}
+                liveSummary={liveSummary}
                 liveCouncil={liveCouncil}
                 liveTasks={liveTasks}
                 isRunning={isRunning}
@@ -1552,7 +1610,225 @@ export default function App() {
                   <div className="flex justify-between">
                     <span className="text-neutral-400">{t('est_cost', 'Est. Cost')}</span>
                     <span className="text-[#35D96B]">
-                      ${(lastAssistantMessage?.executionSummary?.estimatedCostUsd ?? 0).toFixed(4)}
+                      {(isRunning?liveSummary:lastAssistantMessage?.executionSummary) ? '
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-neutral-400">{t('core_roles', 'CORE Roles')}</span>
+                    <span className="text-white">{CORE_ROLES.length}</span>
+                  </div>
+                </div>
+              </section>
+
+              {/* AI Status Quota Bars */}
+              <section className="rounded-[24px] apple-glass p-4 space-y-2.5 text-xs">
+                <h3 className="font-display font-bold text-xs text-[#FFD600]">
+                  {t('ai_status', 'AI Status (API)')}
+                </h3>
+                <div className="space-y-2">
+                  {displayedProviders.map((p) => {
+                    const failed = runtimeMap[p.id]?.animation === 'losing_connection';
+                    const available = isProviderAvailable(p) && !failed;
+                    const pct = p.quota.remainingPct;
+                    const barColor = !available
+                      ? 'bg-[#FF453A]/75'
+                      : pct === null
+                        ? 'bg-[#35D96B]'
+                        : pct <= 20
+                          ? 'bg-[#FF3030]'
+                          : pct <= 50
+                            ? 'bg-[#FFF59D]'
+                            : 'bg-[#FFD600]';
+                    const statusText = runtimeMap[p.id]?.retryAt ? 'WAIT' : runtimeMap[p.id]?.animation==='idle'&&!runtimeMap[p.id]?.connected ? 'READY' : !available
+                      ? 'ERR'
+                      : p.quota.rpdLimit > 0 && pct !== null
+                        ? `${pct}%`
+                        : p.stats.successfulTasks > 0 ? 'OK' : 'SET';
+                    const barWidth = !available ? 100 : pct === null ? 100 : pct;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setInspectedAgent(p)}
+                        className="w-full text-left flex items-center gap-2 hover:bg-white/[0.06] rounded-xl p-1.5 transition-colors"
+                      >
+                        <ProviderLogo protocol={p.protocol} size={14} />
+                        <span className="w-28 truncate text-neutral-200 font-medium">{p.name}</span>
+                        <div className="flex-1 h-2 rounded-full bg-black/75 border border-white/[0.08] overflow-hidden">
+                          <div
+                            className={`h-full ${barColor}`}
+                            style={{ width: `${barWidth}%` }}
+                          />
+                        </div>
+                        <span
+                          className={`w-11 text-right font-mono tabular-nums font-semibold ${
+                            !available ? 'text-[#FF453A]' : pct === null ? 'text-[#35D96B]' : 'text-neutral-300'
+                          }`}
+                        >
+                          {statusText}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            </aside>
+          </div>
+        )}
+      </div>
+
+      <footer className="relative z-10 border-t border-neutral-800/80 px-4 py-2.5 text-center text-[11px] text-neutral-500">
+        {siteConfig.footerText}
+      </footer>
+
+      {/* Agent Inspector Modal */}
+      <AgentInspectorModal provider={displayedProviders.find(p => p.id === inspectedAgent?.id) || null} runtime={inspectedAgent ? runtimeMap[inspectedAgent.id] : undefined} onClose={() => setInspectedAgent(null)} canEdit={!!user && !isRunning} onSaveRoles={saveRoles} />
+
+      {/* Account & Visual Preferences Modal */}
+      {showAccountModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Account and visual preferences"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="max-w-md w-full rounded-2xl border border-[#FFD600]/40 bg-[#141414] p-6 space-y-4 text-xs">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-base text-white">
+                Account & Accessibility Settings
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAccountModal(false)}
+                className="p-1 text-neutral-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-[#090909] border border-neutral-800 p-3.5 space-y-2">
+              {user ? (
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-white">{user.displayName}</div>
+                    <div className="text-neutral-400">{user.email}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => signOutUser()}
+                    className="px-3 py-1.5 rounded-lg bg-neutral-800 text-neutral-200 hover:text-white"
+                  >
+                    Sign Out
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleEmailAuth} className="space-y-3">
+                  <p className="text-neutral-400">
+                    Sign in with email and password. This avoids the Google OAuth restriction on this free Starter Tier project.
+                  </p>
+                  <label className="block text-neutral-300">
+                    Email
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      required
+                      value={authEmail}
+                      onChange={(event) => setAuthEmail(event.target.value)}
+                      className="mt-1 w-full rounded-lg bg-[#141414] border border-neutral-700 px-3 py-2 text-white outline-none focus:border-[#FFD600]"
+                      placeholder="you@example.com"
+                    />
+                  </label>
+                  <label className="block text-neutral-300">
+                    Password
+                    <input
+                      type="password"
+                      autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                      minLength={6}
+                      required
+                      value={authPassword}
+                      onChange={(event) => setAuthPassword(event.target.value)}
+                      className="mt-1 w-full rounded-lg bg-[#141414] border border-neutral-700 px-3 py-2 text-white outline-none focus:border-[#FFD600]"
+                      placeholder="At least 6 characters"
+                    />
+                  </label>
+                  {authError && <p role="alert" className="text-red-400">{authError}</p>}
+                  {authNotice && <p role="status" className="text-yellow-300">{authNotice}</p>}
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full px-3.5 py-2 rounded-lg bg-[#FFD600] text-black font-semibold disabled:opacity-50"
+                  >
+                    {authBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account & send verification' : 'Sign in with email'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode(authMode === 'signin' ? 'signup' : 'signin');
+                      setAuthError('');
+                      setAuthNotice('');
+                    }}
+                    className="w-full px-3 py-2 rounded-lg bg-neutral-800 text-neutral-200 hover:text-white"
+                  >
+                    {authMode === 'signin' ? 'Create a new account' : 'I already have an account'}
+                  </button>
+                </form>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <label className="block text-neutral-300">
+                Response Language (Separate from UI Language)
+                <select
+                  value={responseLanguage}
+                  onChange={(e) => setResponseLanguage(e.target.value)}
+                  className="mt-1 w-full rounded-xl bg-[#090909] border border-neutral-800 px-3 py-2 text-white"
+                >
+                  <option value="Auto-detect">Auto-detect</option>
+                  {languages.map((l) => (
+                    <option key={l.code} value={l.name}>
+                      {l.name} ({l.nativeName})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex items-center justify-between text-neutral-200">
+                <span>Reduced Motion Mode</span>
+                <input
+                  type="checkbox"
+                  checked={reducedMotion}
+                  onChange={(e) => setReducedMotion(e.target.checked)}
+                  className="accent-[#FFD600]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between text-neutral-200">
+                <span>Performance Mode (Disable Particles)</span>
+                <input
+                  type="checkbox"
+                  checked={performanceMode}
+                  onChange={(e) => setPerformanceMode(e.target.checked)}
+                  className="accent-[#FFD600]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between text-neutral-200">
+                <span>Conversation Memory Manager</span>
+                <input
+                  type="checkbox"
+                  checked={memoryEnabled}
+                  onChange={(e) => setMemoryEnabled(e.target.checked)}
+                  className="accent-[#FFD600]"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
++(isRunning?liveSummary:lastAssistantMessage?.executionSummary)!.estimatedCostUsd.toFixed(4)+' est.' : '—'}
                     </span>
                   </div>
                   <div className="flex justify-between">
