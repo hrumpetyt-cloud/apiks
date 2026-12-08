@@ -18,6 +18,7 @@ import {
   Layers,
   Menu,
   MessageSquare,
+  Monitor,
   Mic,
   MicOff,
   Paperclip,
@@ -37,6 +38,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { AdminPanel } from './components/AdminPanel';
+import { AIComputer } from './components/AIComputer';
 import { CoreNetworkHub } from './components/CoreNetworkHub';
 import { ParticleBackground } from './components/ParticleBackground';
 import { ApiksBrandLogo, ProviderLogo } from './components/ProviderLogo';
@@ -86,7 +88,7 @@ import type {
   WorkspaceProject,
 } from './types/apiks';
 
-type NavSection = 'chat' | 'council' | 'projects' | 'tools' | 'statistics' | 'admin';
+type NavSection = 'chat' | 'council' | 'projects' | 'tools' | 'computer' | 'statistics' | 'admin';
 
 const INITIAL_CHATS: ChatConversation[] = [
   {
@@ -129,7 +131,7 @@ const PROJECTS_STORAGE_KEY = 'apiks_projects_v1';
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>(() =>
-    window.location.pathname === '/admin' ? 'admin' : 'chat'
+    window.location.pathname === '/admin' ? 'admin' : window.location.pathname === '/computer' ? 'computer' : 'chat'
   );
   const [providers, setProviders] = useState<AIProviderConfig[]>(DEFAULT_PROVIDERS);
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
@@ -388,7 +390,7 @@ export default function App() {
   const navigateTo = (nav: NavSection) => {
     setActiveNav(nav);
     setMobileMenuOpen(false);
-    const targetPath = nav === 'admin' ? '/admin' : '/';
+    const targetPath = nav === 'admin' ? '/admin' : nav === 'computer' ? '/computer' : '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
@@ -944,6 +946,7 @@ export default function App() {
             { id: 'council' as NavSection, label: t('nav_council', 'AI Council'), icon: <Bot className="w-4 h-4" /> },
             { id: 'projects' as NavSection, label: t('nav_projects', 'Projects'), icon: <Layers className="w-4 h-4" /> },
             { id: 'tools' as NavSection, label: t('nav_tools', 'Tools'), icon: <Wrench className="w-4 h-4" /> },
+            { id: 'computer' as NavSection, label: uiLangCode==='ru'?'Компьютер ИИ':uiLangCode==='lv'?'MI dators':'AI Computer', icon: <Monitor className="w-4 h-4" /> },
             { id: 'statistics' as NavSection, label: t('nav_statistics', 'Statistics'), icon: <BarChart3 className="w-4 h-4" /> },
             { id: 'admin' as NavSection, label: t('nav_admin', 'Admin'), icon: <Settings className="w-4 h-4" /> },
           ].map((item) => {
@@ -1031,7 +1034,7 @@ export default function App() {
 
       {/* Mobile Nav Strip */}
       <div className="md:hidden flex items-center gap-1.5 overflow-x-auto px-3 py-2 border-b border-neutral-800 bg-[#0D0D0D]">
-        {(['chat', 'council', 'projects', 'tools', 'statistics', 'admin'] as NavSection[]).map((id) => (
+        {(['chat', 'council', 'projects', 'tools', 'computer', 'statistics', 'admin'] as NavSection[]).map((id) => (
           <button
             key={id}
             type="button"
@@ -1040,7 +1043,7 @@ export default function App() {
               activeNav === id ? 'bg-[#FFD600] text-black' : 'bg-[#141414] text-neutral-300'
             }`}
           >
-            {id === 'council' ? 'AI Council' : id}
+            {id === 'council' ? 'AI Council' : id === 'computer' ? (uiLangCode==='ru'?'Компьютер ИИ':uiLangCode==='lv'?'MI dators':'AI Computer') : id}
           </button>
         ))}
       </div>
@@ -1090,6 +1093,17 @@ export default function App() {
             onDeleteProject={(id) => setProjects((prev) => prev.filter((p) => p.id !== id))}
             onSelectProject={(id) => handleNewChat(id)}
           />
+        ) : activeNav === 'computer' ? (
+          user?.emailVerified ? (
+            <AIComputer key={user.uid} userId={user.uid} providers={displayedProviders} language={responseLanguage==='Auto-detect'?activePack?.name||'English':responseLanguage} />
+          ) : (
+            <section className="rounded-2xl border border-[#FFD600]/30 bg-[#141414] p-8 text-center space-y-4">
+              <Monitor className="mx-auto text-[#FFD600]" size={42}/>
+              <h2 className="text-xl font-bold">AI Computer</h2>
+              <p className="text-sm text-neutral-300">Sign in with your verified APIK's account to open your private workspace.</p>
+              <button type="button" className="rounded-xl bg-[#FFD600] text-black font-bold px-4 py-2" onClick={()=>setShowAccountModal(true)}>Open account</button>
+            </section>
+          )
         ) : activeNav === 'tools' ? (
           <ToolsView
             codingFiles={codingFilesOverride || lastAssistantMessage?.executionSummary?.codingFiles}
