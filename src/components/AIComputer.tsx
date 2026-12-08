@@ -1,4 +1,4 @@
-import React,{useEffect,useMemo,useRef,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import {Monitor,Folder,FileText,Code2,Globe,Box,HardDrive,Settings,Plus,Download,Upload,Play,Square,Save,Trash2,ArrowLeft,Maximize2,Minimize2,RefreshCw,Search,ExternalLink} from 'lucide-react';
 import type {AIProviderConfig} from '../types/apiks';
 import {RobotAvatar} from './RobotAvatar';
@@ -80,7 +80,7 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
   const importRef=useRef<HTMLInputElement>(null);
   const restoreRef=useRef<HTMLInputElement>(null);
   const abortRef=useRef<AbortController|null>(null);
-  const ready=providers.filter(p=>p.hasSecret&&p.status==='enabled'&&p.capabilities.isFreeTier&&['gemini','groq','openrouter'].includes(p.id));
+  const ready=providers.filter(p=>p.hasSecret&&p.status==='enabled'&&(p.quota.remainingPct===null||p.quota.remainingPct>0)&&p.capabilities.isFreeTier&&['gemini','groq','openrouter'].includes(p.id));
   const activeAgent=ready.find(p=>p.id===agent)||ready[0];
   const visible=workspace.files.filter(f=>f.folder===folder);
   const chosen=workspace.files.filter(f=>selected.includes(f.id));
@@ -91,6 +91,7 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
   useEffect(()=>{return()=>abortRef.current?.abort();},[]);
   useEffect(()=>{if(!full)return;const close=(e:KeyboardEvent)=>{if(e.key==='Escape')setFull(false);};window.addEventListener('keydown',close);return()=>window.removeEventListener('keydown',close);},[full]);
   useEffect(()=>{if(tool==='drive')prepareDrive().then(()=>setGisReady(true)).catch(e=>setStatus(e.message));},[tool]);
+  useEffect(()=>{if(!driveToken)return;const ms=Math.max(0,driveToken.expiresAt-Date.now());const t=setTimeout(()=>{setDriveToken(null);setBackups([]);setStatus('Drive authorization expired. Reconnect to save or restore.');},ms);return()=>clearTimeout(t);},[driveToken]);
   function updateWorkspace(next:Workspace){try{setWorkspace(normalize(next));return true;}catch(e){setStatus(e instanceof Error?e.message:'Save failed.');return false;}}
   function openFile(f:FileItem){setFolder(f.folder);setActive(f.id);setName(f.name);setDraft(f.content);setTool(/\.(html|css|js|ts|py|cpp|h|json|ini|md)$/i.test(f.name)?'code':'notepad');}
   function newFile(ext='txt'){setActive(null);setName('untitled.'+ext);setDraft('');setTool(ext==='txt'?'notepad':'code');}
@@ -159,7 +160,7 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
       <aside className="rounded-xl border border-neutral-800 bg-[#101010] p-3">
         <div className="grid grid-cols-2 lg:grid-cols-1 gap-2">{apps.map(({id,name,Icon,subtitle})=><button key={id} onClick={()=>setTool(id)} className={'flex items-center gap-2 text-left rounded-lg p-2.5 border '+(tool===id?'border-yellow-500 bg-yellow-500/10':'border-neutral-800 hover:border-neutral-500')}><Icon size={20} style={{color:workspace.accent}}/><div className="min-w-0"><div className="text-xs font-semibold">{name}</div><div className="text-[10px] text-neutral-500 truncate">{subtitle}</div></div></button>)}</div>
         <div className="mt-4 border-t border-neutral-800 pt-3 text-xs text-neutral-400">Connected agents</div>
-        <div className="mt-2 space-y-2">{ready.map(p=><button key={p.id} onClick={()=>{setAgent(p.id);setFolder(folders.includes(p.id)?p.id:'shared');}} className="flex w-full items-center gap-2 rounded-lg border border-neutral-800 p-2"><RobotAvatar remainingPct={p.quota.remainingPct} animation={activeAgent?.id===p.id?agentAnimation:'idle'} size={34} label={p.name}/><span className="text-xs">{p.name}</span>{activeAgent?.id===p.id&&<span className="ml-auto text-[10px] text-yellow-400">SELECTED</span>}</button>)}</div>
+        <div className="mt-2 space-y-2">{ready.map(p=><button key={p.id} disabled={busy} onClick={()=>{setAgent(p.id);setFolder(folders.includes(p.id)?p.id:'shared');}} className="flex w-full items-center gap-2 rounded-lg border border-neutral-800 p-2"><RobotAvatar remainingPct={p.quota.remainingPct} animation={activeAgent?.id===p.id?agentAnimation:'idle'} size={34} label={p.name}/><span className="text-xs">{p.name}</span>{activeAgent?.id===p.id&&<span className="ml-auto text-[10px] text-yellow-400">SELECTED</span>}</button>)}</div>
       </aside>
       <main className="min-w-0 rounded-xl border border-neutral-800 bg-[#101010] overflow-hidden">
         <div className="flex items-center justify-between gap-2 border-b border-neutral-800 px-3 py-2.5"><span className="font-semibold text-sm">{toolName}</span><span className="text-xs text-neutral-500">Workspace / {folder}</span></div>
