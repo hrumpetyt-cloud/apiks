@@ -410,10 +410,13 @@ export function createApiApp(): express.Express {
 
   // Multi-Agent Orchestration SSE
   app.post('/api/orchestrate', rateLimit(40, 60_000), async (req, res) => {
-    const { runId, prompt, mode, effort, responseLanguage, schoolGrade, schoolStyle, attachments, roleOverrides } =
+    const { runId, prompt, mode, effort, responseLanguage, schoolGrade, schoolStyle, attachments, roleOverrides, reviewDraft, priorAgentIds, skipProviderIds } =
       req.body as {
         runId?: string;
         roleOverrides?: unknown;
+        reviewDraft?: unknown;
+        priorAgentIds?: unknown;
+        skipProviderIds?: unknown;
         prompt?: string;
         mode?: 'web_work' | 'school' | 'max_correctness' | 'coding';
         effort?: 'instant' | 'low' | 'medium' | 'high' | 'maximum' | 'auto';
@@ -454,6 +457,9 @@ export function createApiApp(): express.Express {
         schoolStyle,
         attachments,
         roleOverrides,
+        reviewDraft,
+        priorAgentIds,
+        skipProviderIds,
       },
       res,
       controller.signal
