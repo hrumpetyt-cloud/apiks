@@ -2,17 +2,24 @@ import type { Response } from 'express';
 import { isProviderAvailable, resolveEffectiveEffort, sanitizePromptInput } from '../src/core/logic';
 import type { AIProviderConfig, AgentRoleId, CoreTask, CouncilMessage, ExecutionStageInfo, ExecutionSummary } from '../src/types/apiks';
 import { callProviderAdapter } from './adapters';
+import { CORE_ROLES } from '../src/core/constants';
 import type { OrchestrateRequest } from './orchestrator';
 import { platformStore } from './store';
 
 const DEADLINE_MS = 22000;
-export async function runFreeOrchestration(req: OrchestrateRequest, res: Response, signal: AbortSignal): Promise<void> {
+export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverrides?: unknown}, res: Response, signal: AbortSignal): Promise<void> {
   const started = Date.now();
   const remaining = () => DEADLINE_MS - (Date.now() - started);
   const send = (event: string, data: unknown) => {
     if (!res.writableEnded) res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
   };
-  const eligible = platformStore.getProviders().filter(p => isProviderAvailable(p) && p.capabilities.isFreeTier)
+  const overrides = req.roleOverrides && typeof req.roleOverrides === 'object' && !Array.isArray(req.roleOverrides) ? req.roleOverrides as Record<string,unknown> : {};
+  const allowedRoles = new Set(CORE_ROLES.map(r=>r.id));
+  const eligible = platformStore.getProviders().map(p=>{
+    const assigned = Object.prototype.hasOwnProperty.call(overrides,p.id) ? overrides[p.id] : undefined;
+    const roles = Array.isArray(assigned) ? [...new Set(assigned.filter((r): r is AgentRoleId => typeof r==='string' && allowedRoles.has(r as AgentRoleId)))] : p.roles;
+    return {...p,roles};
+  }).filter(p => isProviderAvailable(p) && p.capabilities.isFreeTier)
     .sort((a,b) => b.capabilities.speedScore - a.capabilities.speedScore);
   const prompt = sanitizePromptInput(req.prompt);
   const requested = resolveEffectiveEffort(prompt, req.effort);
@@ -42,7 +49,7 @@ export async function runFreeOrchestration(req: OrchestrateRequest, res: Respons
   async function call(p:AIProviderConfig, role:AgentRoleId, system:string, user:string, maxMs:number) {
     const ms=Math.min(maxMs,remaining()-500);
     if(ms<500 || signal.aborted) throw new Error('Execution time budget exhausted.');
-    state(p,role,'thinking','Working',25);
+    state(p,role,role==='connector' ? 'connecting_results' : role==='verifier' ? 'checking_info' : req.mode==='coding' ? 'coding' : 'thinking','Working',25);
     send('network_particle',{id:'pt-'+p.id+'-'+role+'-'+Date.now(),fromId:'core',toId:p.id,label:role,kind:'task',timestamp:Date.now()});
     const timeout = new AbortController();
     const combined = AbortSignal.any([signal,timeout.signal]);
@@ -56,6 +63,7 @@ export async function runFreeOrchestration(req: OrchestrateRequest, res: Respons
       used.add(p.id); totalTokens+=result.tokensUsed;totalCost+=result.estimatedCostUsd;
       platformStore.recordProviderUsage(p.id,result.tokensUsed,result.estimatedCostUsd,result.latencyMs,true);
       state(p,role,'finishing','Completed',100,result.latencyMs);
+      send('network_particle',{id:'result-'+p.id+'-'+role+'-'+Date.now(),fromId:p.id,toId:'core',label:role,kind:'result',timestamp:Date.now()});
       return result.text;
     } catch(e) {
       const raw=e instanceof Error?e.message:'Request failed';
@@ -82,19 +90,22 @@ export async function runFreeOrchestration(req: OrchestrateRequest, res: Respons
     if(effective==='instant') {
       for(const p of eligible) {
         try {
-          const answer=await call(p,'worker',instruction,input,6500);
+          const answer=await call(p,'worker',instruction,input,9500);
           stages[1].status='done';stages[1].agentName=p.name;finish(answer);return;
         }catch {redistributed++;if(remaining()<1000||signal.aborted)break;}
       }
       throw new Error('All attempted providers failed. '+warnings.join('; '));
     }
-    const workers=eligible.slice(0,effective==='low'?2:3);
+    const workers=eligible.slice().sort((a,b)=>Number(b.roles.includes('worker'))-Number(a.roles.includes('worker')) || b.capabilities.speedScore-a.capabilities.speedScore).slice(0,effective==='low'?2:3);
+    const reservedRoles:AgentRoleId[]=['supervisor','distributor','planner','connector','editor','verifier','judge','backup_agent'];
+    const getWorkerRole=(p:AIProviderConfig):AgentRoleId=>p.roles.find(r=>!reservedRoles.includes(r)) || p.roles[0] || 'worker';
     const answers=await Promise.all(workers.map(async(p,i)=>{
-      const task:CoreTask={taskId:'task-'+(i+1),title:'Independent analysis '+(i+1),assignedAgentId:p.id,assignedRole:'worker',dependencies:[],expectedOutput:'An independent answer and concise evidence',status:'running',budget:{maxTokens:1024,maxCostUsd:0,timeoutMs:8000}};
+      const role=getWorkerRole(p);
+      const task:CoreTask={taskId:'task-'+(i+1),title:'Independent '+role.replace(/_/g,' ')+' analysis',assignedAgentId:p.id,assignedRole:role,dependencies:[],expectedOutput:'An independent answer and concise evidence',status:'running',budget:{maxTokens:1024,maxCostUsd:0,timeoutMs:11000}};
       tasks.push(task);send('task_update',{tasks});
       try{
-        const answer=await call(p,'worker',instruction+' Give an independent answer with the relevant evidence.',input,8000);
-        task.status='completed';task.result=answer;log(p,'worker',1,answer.slice(0,1200));return {p,answer};
+        const answer=await call(p,role,instruction+' Your assigned role is '+role+'. '+(CORE_ROLES.find(r=>r.id===role)?.description||'')+' Give an independent answer with relevant evidence.',input,11000);
+        task.status='completed';task.result=answer;log(p,role,1,answer.slice(0,1200));return {p,answer};
       }catch(e){task.status='failed';task.error=e instanceof Error?e.message:'Request failed';return null;}
       finally{send('task_update',{tasks});}
     }));
@@ -106,12 +117,12 @@ export async function runFreeOrchestration(req: OrchestrateRequest, res: Respons
     let review='';
     if((effective==='high'||effective==='maximum'||req.mode==='max_correctness')&&remaining()>10000) {
       stages[2].status='active';publish();
-      const p=good[1].p;
+      const p=eligible.find(p=>p.roles.includes('verifier')) || good[1].p;
       try{review=await call(p,'verifier',instruction+' Compare the independent answers. Identify specific disagreements and errors without assuming the majority is right.',input+'\n\n'+findings,4500);log(p,'verifier',2,review.slice(0,1200));stages[2].status='done';}
       catch{stages[2].status='error';warnings.push('Cross-check did not finish.');}
     }else stages[2].status='skipped';
     stages[3].status='active';publish();
-    for(const a of good) {
+    for(const a of good.slice().sort((a,b)=>Number(b.p.roles.includes('connector'))-Number(a.p.roles.includes('connector')))) {
       if(remaining()<1200||signal.aborted)break;
       try{
         const final=await call(a.p,'connector',instruction+' Synthesize the independent answers into a single answer. Resolve differences using evidence and state uncertainty when necessary. Do not invent verification.',input+'\n\nIndependent answers:\n'+findings+'\n\nReview:\n'+review,7000);
@@ -122,6 +133,6 @@ export async function runFreeOrchestration(req: OrchestrateRequest, res: Respons
     warnings.push('Synthesis did not finish within the hosting deadline; independent results are shown without a final consensus.');
     finish('**Independent answers (final synthesis unavailable)**\n\n'+findings);
   }catch(e){
-    if(!res.writableEnded){send('error_event',{message:e instanceof Error?e.message:'Execution failed.',aborted:signal.aborted});res.end();}
+    if(!res.writableEnded){send('providers_refresh',platformStore.getProviders());send('error_event',{message:e instanceof Error?e.message:'Execution failed.',aborted:signal.aborted});res.end();}
   }
 }
