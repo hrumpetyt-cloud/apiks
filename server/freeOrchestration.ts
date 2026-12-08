@@ -59,7 +59,7 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
     for(let attempt=0;attempt<2;attempt++){
       const left=Math.min(stopAt-Date.now(),remaining()-800);
       if(left<1000 || signal.aborted) break;
-      const ms=attempt===0 && left>7000 ? Math.floor(left*0.72) : left;
+      const ms=attempt===0 && left>7000 ? Math.floor(left*(effective==='maximum'?0.82:0.72)) : left;
       const begin=Date.now();
       const cooldown=providerCooldowns.get(p.id) ?? 0;
       if(cooldown>begin) throw new Error(p.name+': cooldown active');
@@ -95,13 +95,13 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
         }
         const transient=!signal.aborted && (timedOut || status===408 || status===429 || (status!==undefined && status>=500) || status===undefined);
         const retryDelay=status===429?(e instanceof ProviderHttpError?e.retryAfterMs??60000:60000):e instanceof ProviderHttpError?e.retryAfterMs??700:700;
-        const retryAt=transient?Date.now()+retryDelay:undefined;
-        if(retryAt!==undefined) providerCooldowns.set(p.id,retryAt);
         const canRetry=transient&&attempt===0&&Math.min(stopAt-Date.now(),remaining()-800)>retryDelay+1500;
+        const retryAt=transient?Date.now()+(canRetry?retryDelay:Math.max(retryDelay,5000)):undefined;
+        if(retryAt!==undefined) providerCooldowns.set(p.id,retryAt);
         if(canRetry){
           state(p,role,'recovering',lastDetail+'; retrying',0,0,retryAt);
           redistributed++;
-          await new Promise(resolve=>setTimeout(resolve,retryDelay));
+          await new Promise(resolve=>setTimeout(resolve,retryDelay+25));
           continue;
         }
         state(p,role,'losing_connection',lastDetail,0,Date.now()-begin,retryAt);
@@ -133,15 +133,21 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
       stages[1].status='skipped';
       stages[2].status='active';stages[2].label='Maximum: final independent review';publish();
       const ranked=eligible.slice().sort((a,b)=>Number(priorIds.has(a.id))-Number(priorIds.has(b.id)) || Number(b.roles.includes('verifier'))-Number(a.roles.includes('verifier')) || b.capabilities.speedScore-a.capabilities.speedScore);
-      for(const p of ranked){
-        if(remaining()<2000||signal.aborted)break;
+      const independent=ranked.find(p=>!priorIds.has(p.id));
+      const known=ranked.find(p=>priorIds.has(p.id));
+      const reviewers=[...new Map([independent,known,...ranked].filter((p):p is AIProviderConfig=>!!p).map(p=>[p.id,p])).values()].slice(0,2);
+      const revisions=await Promise.all(reviewers.map(async p=>{
         try{
-          const answer=await call(p,'verifier',instruction+' Review the draft against the original request. Correct mistakes, improve completeness, preserve working code and return the full revised answer, not merely review notes.',input+'\n\nDraft to review:\n'+reviewDraft,Math.min(14000,remaining()-800));
+          const answer=await call(p,'verifier',instruction+' Review the draft against the original request. Correct mistakes, improve completeness, preserve working code and return the full revised answer, not merely review notes.',input+'\n\nDraft to review:\n'+reviewDraft,Math.min(19000,remaining()-800));
           log(p,'verifier',4,'Reviewed and revised the draft: '+answer.slice(0,1000));
-          stages[2].status='done';stages[2].agentName=p.name;stages[2].detail=priorIds.has(p.id)?'Additional self-review':'Review by an additional provider';
-          stages[3].status='done';stages[3].label='Maximum: revised answer';
-          finish(answer);return;
-        }catch{redistributed++;}
+          return {p,answer};
+        }catch{redistributed++;return null;}
+      }));
+      const result=revisions.find(r=>r&&!priorIds.has(r.p.id))||revisions.find(r=>r!==null);
+      if(result){
+        stages[2].status='done';stages[2].agentName=result.p.name;stages[2].detail=priorIds.has(result.p.id)?'Additional self-review':'Review by an additional provider';
+        stages[3].status='done';stages[3].label='Maximum: revised answer';
+        finish(result.answer);return;
       }
       throw new Error('Additional review failed. '+warnings.join('; '));
     }
@@ -159,10 +165,10 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
     const getWorkerRole=(p:AIProviderConfig):AgentRoleId=>p.roles.find(r=>!reservedRoles.includes(r)) || p.roles[0] || 'worker';
     const answers=await Promise.all(workers.map(async(p,i)=>{
       const role=getWorkerRole(p);
-      const task:CoreTask={taskId:'task-'+(i+1),title:'Independent '+role.replace(/_/g,' ')+' analysis',assignedAgentId:p.id,assignedRole:role,dependencies:[],expectedOutput:'An independent answer and concise evidence',status:'running',budget:{maxTokens:tokenCap,maxCostUsd:0,timeoutMs:effective==='maximum'?15000:11000}};
+      const task:CoreTask={taskId:'task-'+(i+1),title:'Independent '+role.replace(/_/g,' ')+' analysis',assignedAgentId:p.id,assignedRole:role,dependencies:[],expectedOutput:'An independent answer and concise evidence',status:'running',budget:{maxTokens:tokenCap,maxCostUsd:0,timeoutMs:effective==='maximum'?17000:11000}};
       tasks.push(task);send('task_update',{tasks});
       try{
-        const answer=await call(p,role,instruction+' Your assigned role is '+role+'. '+(CORE_ROLES.find(r=>r.id===role)?.description||'')+' Give an independent answer with relevant evidence.',input,effective==='maximum'?15000:11000);
+        const answer=await call(p,role,instruction+' Your assigned role is '+role+'. '+(CORE_ROLES.find(r=>r.id===role)?.description||'')+' Give an independent answer with relevant evidence.',input,effective==='maximum'?17000:11000);
         task.status='completed';task.result=answer;log(p,role,1,answer.slice(0,1200));return {p,answer};
       }catch(e){task.status='failed';task.error=e instanceof Error?e.message:'Request failed';return null;}
       finally{send('task_update',{tasks});}
@@ -170,7 +176,7 @@ export async function runFreeOrchestration(req: OrchestrateRequest & {roleOverri
     const good=answers.filter((a):a is NonNullable<typeof a>=>a!==null);
     if(!good.length) throw new Error('No provider returned an answer. '+warnings.join('; '));
     stages[1].status='done';stages[1].detail=good.length+' successful independent answers';publish();
-    if(good.length===1){warnings.push('Only one provider answered; no independent cross-check was possible.');finish(good[0].answer);return;}
+    if(good.length===1){warnings.push('First pass: only one provider answered; no independent cross-check in this pass.');finish(good[0].answer);return;}
     const findings=good.map(a=>a.p.name+':\n'+a.answer).join('\n\n');
     let review='';
     if((effective==='high'||effective==='maximum'||req.mode==='max_correctness')&&remaining()>10000) {
