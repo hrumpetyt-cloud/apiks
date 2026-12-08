@@ -62,7 +62,8 @@ import {
   loadProjectsFromFirestore,
   saveChatToFirestore,
   saveProjectToFirestore,
-  signInWithGoogle,
+  registerWithEmailPassword,
+  signInWithEmailPassword,
   signOutUser,
   subscribeAuth,
 } from './firebase/client';
@@ -144,6 +145,12 @@ export default function App() {
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(true);
 
   const [user, setUser] = useState<User | null>(null);
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
   const [chats, setChats] = useState<ChatConversation[]>(() => {
     try {
       const saved = localStorage.getItem(CHATS_STORAGE_KEY);
@@ -331,6 +338,30 @@ export default function App() {
       { id: `notif-${Date.now()}`, text, time: new Date().toLocaleTimeString() },
       ...prev.slice(0, 14),
     ]);
+  };
+
+  const handleEmailAuth = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setAuthBusy(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      if (authMode === 'signup') {
+        await registerWithEmailPassword(authEmail, authPassword);
+        setAuthPassword('');
+        setAuthMode('signin');
+        setAuthNotice('Verification email sent. Open the link in your inbox, then sign in here.');
+      } else {
+        await signInWithEmailPassword(authEmail, authPassword);
+        setAuthPassword('');
+        setShowAccountModal(false);
+        addNotification('Signed in successfully.');
+      }
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Authentication failed. Please try again.');
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   const handleNewChat = (projectId?: string) => {
@@ -1583,16 +1614,56 @@ export default function App() {
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-neutral-400">Sign in to sync chats & projects to Firebase</span>
+                <form onSubmit={handleEmailAuth} className="space-y-3">
+                  <p className="text-neutral-400">
+                    Sign in with email and password. This avoids the Google OAuth restriction on this free Starter Tier project.
+                  </p>
+                  <label className="block text-neutral-300">
+                    Email
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      required
+                      value={authEmail}
+                      onChange={(event) => setAuthEmail(event.target.value)}
+                      className="mt-1 w-full rounded-lg bg-[#141414] border border-neutral-700 px-3 py-2 text-white outline-none focus:border-[#FFD600]"
+                      placeholder="you@example.com"
+                    />
+                  </label>
+                  <label className="block text-neutral-300">
+                    Password
+                    <input
+                      type="password"
+                      autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                      minLength={6}
+                      required
+                      value={authPassword}
+                      onChange={(event) => setAuthPassword(event.target.value)}
+                      className="mt-1 w-full rounded-lg bg-[#141414] border border-neutral-700 px-3 py-2 text-white outline-none focus:border-[#FFD600]"
+                      placeholder="At least 6 characters"
+                    />
+                  </label>
+                  {authError && <p role="alert" className="text-red-400">{authError}</p>}
+                  {authNotice && <p role="status" className="text-yellow-300">{authNotice}</p>}
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full px-3.5 py-2 rounded-lg bg-[#FFD600] text-black font-semibold disabled:opacity-50"
+                  >
+                    {authBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account & send verification' : 'Sign in with email'}
+                  </button>
                   <button
                     type="button"
-                    onClick={() => signInWithGoogle().catch((e) => addNotification(e.message))}
-                    className="px-3.5 py-2 rounded-lg bg-[#FFD600] text-black font-semibold"
+                    onClick={() => {
+                      setAuthMode(authMode === 'signin' ? 'signup' : 'signin');
+                      setAuthError('');
+                      setAuthNotice('');
+                    }}
+                    className="w-full px-3 py-2 rounded-lg bg-neutral-800 text-neutral-200 hover:text-white"
                   >
-                    Sign In with Google
+                    {authMode === 'signin' ? 'Create a new account' : 'I already have an account'}
                   </button>
-                </div>
+                </form>
               )}
             </div>
 
