@@ -191,6 +191,21 @@ export interface ExecutionStageInfo {
   durationMs?: number;
 }
 
+export interface ProviderRunUsage {
+  providerId: string;
+  providerName: string;
+  model: string;
+  status: 'success' | 'error';
+  tokens: number | null;
+  tokenSource: 'reported' | 'estimated' | 'unknown';
+  inputTokens?: number;
+  outputTokens?: number;
+  estimatedCostUsd: number | null;
+  actualCostUsd: number | null;
+  latencyMs: number;
+  error?: string;
+}
+
 export interface ExecutionSummary {
   runId: string;
   isDemo: boolean;
@@ -200,6 +215,10 @@ export interface ExecutionSummary {
   stages: ExecutionStageInfo[];
   tasks: CoreTask[];
   totalTokens: number;
+  reportedTokens?: number;
+  estimatedTokens?: number;
+  usage?: ProviderRunUsage[];
+  successfulProviderIds?: string[];
   estimatedCostUsd: number;
   actualCostUsd: number | null;
   durationMs: number;
@@ -218,6 +237,7 @@ export interface AgentRuntimeState {
   progress: number; // 0-100
   responseTimeMs: number;
   connected: boolean;
+  retryAt?: number;
 }
 
 export interface ChatAttachment {
