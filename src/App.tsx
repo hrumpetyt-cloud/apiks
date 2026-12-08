@@ -538,6 +538,24 @@ export default function App() {
       const ct = res.headers.get('content-type') || '';
       if (!res.ok || !res.body || !ct.includes('text/event-stream')) {
         if (!siteConfig.demoMode) {
+          const responseText = await res.text().catch(() => '');
+          let serverDetail = responseText.trim();
+          try {
+            const parsed = JSON.parse(responseText);
+            serverDetail = parsed.error || parsed.message || responseText;
+          } catch {
+            // Keep plain-text responses; strip HTML from platform error pages.
+          }
+          serverDetail = serverDetail.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 900);
+          if (!serverDetail) {
+            serverDetail = res.ok
+              ? 'The server returned a successful status but did not provide a readable event stream.'
+              : 'The server returned an empty error response.';
+          }
+          const errorTitle = res.status === 401 || res.status === 403
+            ? 'Sign-in required'
+            : `Backend error (HTTP ${res.status})`;
+          const errorAnswer = `### ${errorTitle}\n\n${serverDetail}\n\nHTTP status: ${res.status}. Content-Type: ${ct || 'missing'}.`;
           const errMap: Record<string, AgentRuntimeState> = {};
           for (const p of providers) {
             if (!p.hasSecret) {
@@ -552,17 +570,16 @@ export default function App() {
             }
           }
           setRuntimeMap(errMap);
-          const errorAnswer = res.status === 401 || res.status === 403 ? `### Sign-in required\n\nSign in with the Firebase account whose UID is configured in Netlify (APIKS_OWNER_UID).` : `### API Error — No API Key Connected\n\nNo AI provider currently has an active API key or live backend server connected for *"${promptText.trim()}"*.\n\n- **Netlify Full-Stack**: Deploy \`Complete Project (.zip)\` with Netlify Functions and configure \`GEMINI_API_KEY\` (plus optional provider keys) in **Netlify → Site configuration → Environment variables**.\n- **Local / Server**: Add keys in **Admin** or \`.env\` to run live multi-agent inference.`;
           const errSummary: ExecutionSummary = {
             runId,
             isDemo: false,
             mode: runMode,
             effort: effort === 'auto' ? 'medium' : effort,
             budgetStrategy: siteConfig.budgetPolicy.strategy,
-            stages: liveStages.map((s, idx) => ({
-              ...s,
+            stages: liveStages.map((stage, idx) => ({
+              ...stage,
               status: idx === 0 ? ('error' as const) : ('skipped' as const),
-              detail: idx === 0 ? 'No API key connected' : undefined,
+              detail: idx === 0 ? `HTTP ${res.status}: ${serverDetail.slice(0, 120)}` : undefined,
             })),
             tasks: [],
             totalTokens: 0,
@@ -572,7 +589,7 @@ export default function App() {
             disagreementsResolved: 0,
             redistributedTasks: 0,
             activeAgentCount: 0,
-            warnings: ['API Error: No AI provider API key connected.'],
+            warnings: [`Backend request failed with HTTP ${res.status}: ${serverDetail.slice(0, 240)}`],
           };
           const errorMsg: ChatMessage = {
             id: `msg-a-${Date.now()}`,
@@ -585,7 +602,7 @@ export default function App() {
           setLiveStages(errSummary.stages);
           setStreamingText(errorAnswer);
           setActiveTab('final');
-          addNotification('API Error: No AI API key connected.');
+          addNotification(`API request failed: HTTP ${res.status}`);
           updateChatAndSync({
             ...chatWithUser,
             updatedAt: new Date().toISOString(),
