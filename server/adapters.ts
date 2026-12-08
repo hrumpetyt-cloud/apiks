@@ -45,7 +45,7 @@ export async function callProviderAdapter(input: AdapterCallInput): Promise<Adap
   const start = Date.now();
 
   if (provider.protocol === 'gemini') {
-    const model = provider.modelId || 'gemini-2.5-flash-lite';
+    const model = provider.modelId || 'gemini-3.5-flash-lite';
     if (!/^[a-zA-Z0-9._-]+$/.test(model)) throw new Error('Invalid Gemini model ID');
     const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
       method: 'POST',
@@ -157,6 +157,7 @@ export async function callProviderAdapter(input: AdapterCallInput): Promise<Adap
       body: JSON.stringify({
         model: provider.modelId,
         max_tokens: 1024,
+        ...(provider.protocol === 'groq' && provider.modelId.startsWith('openai/gpt-oss-') ? { reasoning_effort: 'low' } : {}),
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
