@@ -41,6 +41,7 @@ interface ResponseTabsProps {
   onTabChange: (tab: ResponseTabId) => void;
   streamingText: string;
   lastAssistantMessage?: ChatMessage;
+  liveSummary?: ExecutionSummary;
   liveCouncil: CouncilMessage[];
   liveTasks: CoreTask[];
   isRunning: boolean;
@@ -62,6 +63,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
   onTabChange,
   streamingText,
   lastAssistantMessage,
+  liveSummary,
   liveCouncil,
   liveTasks,
   isRunning,
@@ -86,7 +88,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
     ? liveCouncil
     : lastAssistantMessage?.councilLog || liveCouncil;
 
-  const summary: ExecutionSummary | undefined = lastAssistantMessage?.executionSummary;
+  const summary: ExecutionSummary | undefined = isRunning?liveSummary:lastAssistantMessage?.executionSummary;
   const tasks = isRunning ? liveTasks : summary?.tasks || liveTasks;
   const isDemo = Boolean(summary?.isDemo ?? councilMessages[0]?.isDemo);
 
@@ -178,8 +180,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                     const isApiError =
                       !isRunning &&
                       (summary?.activeAgentCount === 0 ||
-                        /^(###\s*)?(API ?Error|Backend error|Sign-in required)/i.test(answerText) ||
-                        summary?.warnings?.some((w) => w.includes('API Error')));
+                        /^(###\s*)?(API ?Error|Backend error|Sign-in required)/i.test(answerText));
                     return isApiError ? (
                       <div className="flex items-center gap-2 text-xs text-[#FF6B6B] font-semibold">
                         <AlertTriangle className="w-4 h-4 text-[#FF453A]" />
@@ -188,7 +189,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                     ) : (
                       <div className="flex items-center gap-2 text-xs text-neutral-400">
                         <CheckCircle2 className="w-4 h-4 text-[#35D96B]" />
-                        <span>{isRunning ? 'Receiving response...' : 'Response ready'}</span>
+                        <span>{isRunning ? 'Receiving response...' : summary?.warnings?.length ? 'Response ready — see warnings' : 'Response ready'}</span>
                       </div>
                     );
                   })()}
@@ -378,10 +379,11 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
               <>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="rounded-xl bg-[#0D0D0D] border border-neutral-800 p-3">
-                    <div className="text-neutral-400">Total Tokens</div>
+                    <div className="text-neutral-400">Known + estimated tokens</div>
                     <div className="font-mono tabular-nums text-base font-bold text-white mt-1">
                       {summary.totalTokens.toLocaleString()}
                     </div>
+                    {summary.reportedTokens!==undefined&&<div className="text-[10px] text-neutral-500 mt-1">{summary.reportedTokens.toLocaleString()} reported · {(summary.estimatedTokens||0).toLocaleString()} estimated</div>}
                   </div>
                   <div className="rounded-xl bg-[#0D0D0D] border border-neutral-800 p-3">
                     <div className="text-neutral-400">Estimated Cost</div>
@@ -402,6 +404,49 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                     </div>
                   </div>
                 </div>
+                {summary.usage&&summary.usage.length>0&&<div className="rounded-xl border border-neutral-800 bg-[#0D0D0D] p-3 space-y-2 overflow-x-auto">
+                  <div className="font-semibold text-[#FFD600]">Provider usage · {summary.usage.length} attempts</div>
+                  <table className="w-full text-left text-xs"><thead className="text-neutral-400"><tr><th>Agent / model</th><th>Tokens</th><th>Est. USD</th><th>Reported USD</th><th>Result</th></tr></thead><tbody>
+                  {summary.usage.map((u,i)=><tr key={i} className="border-t border-neutral-800"><td className="py-2 pr-2">{u.providerName}<div className="text-[10px] text-neutral-500 break-all">{u.model}</div></td><td>{u.tokens===null?'Unknown':u.tokens.toLocaleString()+(u.tokenSource==='estimated'?' est.':'')}{u.inputTokens!==undefined&&<div className="text-[10px] text-neutral-500">{u.inputTokens} in / {u.outputTokens??'—'} out</div>}</td><td>{u.estimatedCostUsd===null?'—':'
+                  <div>Mode: <strong className="text-white">{summary.mode}</strong> · Effort: <strong className="text-white uppercase">{summary.effort}</strong> · Strategy: <strong className="text-white">{summary.budgetStrategy}</strong></div>
+                  <div>Active Agents: <strong>{summary.activeAgentCount}</strong> · Disagreements Resolved: <strong>{summary.disagreementsResolved}</strong> · Redistributed Tasks: <strong>{summary.redistributedTasks}</strong></div>
+                  {summary.warnings.length > 0 && (
+                    <div className="text-[#FF3030] pt-1">
+                      Warnings: {summary.warnings.join(' | ')}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+      {showBottom && <button type="button" onClick={jumpBottom} title="Scroll to latest message" className="absolute right-4 bottom-4 rounded-full bg-[#FFD600] text-black shadow-lg p-2.5"><ArrowDown size={18}/></button>}
+    </section>
+  );
+};
++u.estimatedCostUsd.toFixed(6)}</td><td>{u.actualCostUsd===null?'Unknown':'
+                  <div>Mode: <strong className="text-white">{summary.mode}</strong> · Effort: <strong className="text-white uppercase">{summary.effort}</strong> · Strategy: <strong className="text-white">{summary.budgetStrategy}</strong></div>
+                  <div>Active Agents: <strong>{summary.activeAgentCount}</strong> · Disagreements Resolved: <strong>{summary.disagreementsResolved}</strong> · Redistributed Tasks: <strong>{summary.redistributedTasks}</strong></div>
+                  {summary.warnings.length > 0 && (
+                    <div className="text-[#FF3030] pt-1">
+                      Warnings: {summary.warnings.join(' | ')}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+      {showBottom && <button type="button" onClick={jumpBottom} title="Scroll to latest message" className="absolute right-4 bottom-4 rounded-full bg-[#FFD600] text-black shadow-lg p-2.5"><ArrowDown size={18}/></button>}
+    </section>
+  );
+};
++u.actualCostUsd.toFixed(6)}</td><td className={u.status==='success'?'text-green-400':'text-red-400'}>{u.status==='success'?'OK':u.error||'Failed'}</td></tr>)}
+                  </tbody></table>
+                  <div className="text-neutral-500 text-[10px]">Free-tier cost is an estimate unless reported by the provider. Failed or cancelled requests may have unreported token usage.</div>
+                </div>}
                 <div className="rounded-xl bg-[#0D0D0D] border border-neutral-800 p-3 space-y-1 text-neutral-300">
                   <div>Mode: <strong className="text-white">{summary.mode}</strong> · Effort: <strong className="text-white uppercase">{summary.effort}</strong> · Strategy: <strong className="text-white">{summary.budgetStrategy}</strong></div>
                   <div>Active Agents: <strong>{summary.activeAgentCount}</strong> · Disagreements Resolved: <strong>{summary.disagreementsResolved}</strong> · Redistributed Tasks: <strong>{summary.redistributedTasks}</strong></div>
