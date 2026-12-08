@@ -7,6 +7,8 @@ export interface AdapterCallInput {
   systemPrompt: string;
   userPrompt: string;
   signal?: AbortSignal;
+  maxOutputTokens?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high';
 }
 
 export interface AdapterCallResult {
@@ -14,6 +16,25 @@ export interface AdapterCallResult {
   tokensUsed: number;
   latencyMs: number;
   estimatedCostUsd: number;
+  actualCostUsd?: number | null;
+  tokensReported?: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+  modelUsed?: string;
+}
+
+export class ProviderHttpError extends Error {
+  status: number;
+  retryAfterMs?: number;
+  constructor(provider: string, response: Response) {
+    super(provider + ' HTTP ' + response.status);
+    this.status = response.status;
+    const value = response.headers.get('retry-after');
+    if (value) {
+      const ms = /^\d+(\.\d+)?$/.test(value) ? Number(value)*1000 : Date.parse(value)-Date.now();
+      if(Number.isFinite(ms)) this.retryAfterMs = Math.max(0,ms);
+    }
+  }
 }
 
 async function withBackoff<T>(fn: () => Promise<T>, retries = 2, signal?: AbortSignal): Promise<T> {
@@ -43,6 +64,8 @@ export async function callProviderAdapter(input: AdapterCallInput): Promise<Adap
   }
 
   const start = Date.now();
+  const maxTokens = Math.max(128, Math.min(8192, Math.floor(input.maxOutputTokens ?? 1024)));
+  const reasoning = input.reasoningEffort ?? 'low';
 
   if (provider.protocol === 'gemini') {
     const model = provider.modelId || 'gemini-3.5-flash-lite';
@@ -54,15 +77,17 @@ export async function callProviderAdapter(input: AdapterCallInput): Promise<Adap
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: 1024, ...(model.startsWith('gemini-2.5-flash') ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
+        generationConfig: { maxOutputTokens: maxTokens, ...(model.startsWith('gemini-2.5-flash') && reasoning === 'low' ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
       }),
       signal,
     });
-    if (!resp.ok) throw new Error('Gemini HTTP ' + resp.status + ': provider rejected request');
-    const result = await resp.json() as { candidates?: Array<{ content?: { parts?: Array<{text?:string;thought?:boolean}> } }>; usageMetadata?: {totalTokenCount?:number} };
+    if (!resp.ok) throw new ProviderHttpError('Gemini', resp);
+    const result = await resp.json() as { candidates?: Array<{ content?: { parts?: Array<{text?:string;thought?:boolean}> } }>; usageMetadata?: {totalTokenCount?:number;promptTokenCount?:number;candidatesTokenCount?:number;thoughtsTokenCount?:number} };
     const text = result.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text || '').join('') || '';
-    const tokensUsed = result.usageMetadata?.totalTokenCount ?? Math.max(20, Math.round((userPrompt.length + text.length) / 4));
-    return { text, tokensUsed, latencyMs: Date.now() - start, estimatedCostUsd: (tokensUsed / 1000) * provider.capabilities.costPer1kTokensUsd };
+    const usage = result.usageMetadata;
+    const tokensReported = typeof usage?.totalTokenCount === 'number';
+    const tokensUsed = usage?.totalTokenCount ?? Math.ceil((systemPrompt.length + userPrompt.length + text.length) / 4);
+    return { text, tokensUsed, tokensReported, inputTokens:usage?.promptTokenCount, outputTokens:usage?.candidatesTokenCount, modelUsed:model, actualCostUsd:null, latencyMs: Date.now() - start, estimatedCostUsd: (tokensUsed / 1000) * provider.capabilities.costPer1kTokensUsd };
   }
 
   // Validate endpoint against SSRF before any external fetch
@@ -156,8 +181,9 @@ export async function callProviderAdapter(input: AdapterCallInput): Promise<Adap
       },
       body: JSON.stringify({
         model: provider.modelId,
-        max_tokens: 1024,
-        ...(provider.protocol === 'groq' && provider.modelId.startsWith('openai/gpt-oss-') ? { reasoning_effort: 'low' } : {}),
+        ...(provider.protocol === 'groq' ? {max_completion_tokens:maxTokens} : {max_tokens:maxTokens}),
+        ...(provider.protocol === 'groq' && provider.modelId.startsWith('openai/gpt-oss-') ? { reasoning_effort: reasoning } : {}),
+        ...(provider.protocol === 'openrouter' ? {usage:{include:true}} : {}),
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
@@ -166,25 +192,21 @@ export async function callProviderAdapter(input: AdapterCallInput): Promise<Adap
       signal,
     });
     if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      throw new Error(`${provider.name} HTTP ${resp.status}: ${'Provider rejected request (see provider dashboard)' }`);
+      throw new ProviderHttpError(provider.name, resp);
     }
     return resp.json() as Promise<{
       choices?: Array<{ message?: { content?: string } }>;
-      usage?: { total_tokens?: number };
+      model?: string;
+      usage?: { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number; cost?: number };
     }>;
   }, 0, signal);
 
   const text = res.choices?.[0]?.message?.content ?? '';
-  const tokensUsed =
-    res.usage?.total_tokens ?? Math.max(20, Math.round((userPrompt.length + text.length) / 4));
+  const tokensReported = typeof res.usage?.total_tokens === 'number';
+  const tokensUsed = res.usage?.total_tokens ?? Math.ceil((systemPrompt.length + userPrompt.length + text.length) / 4);
   const latencyMs = Date.now() - start;
-  return {
-    text,
-    tokensUsed,
-    latencyMs,
-    estimatedCostUsd: (tokensUsed / 1000) * provider.capabilities.costPer1kTokensUsd,
-  };
+  const actualCostUsd = provider.protocol === 'openrouter' && typeof res.usage?.cost === 'number' && Number.isFinite(res.usage.cost) ? res.usage.cost : null;
+  return {text,tokensUsed,tokensReported,inputTokens:res.usage?.prompt_tokens,outputTokens:res.usage?.completion_tokens,modelUsed:res.model || provider.modelId,actualCostUsd,latencyMs,estimatedCostUsd:actualCostUsd ?? (tokensUsed/1000)*provider.capabilities.costPer1kTokensUsd};
 }
 
 export async function testProviderConnection(provider: AIProviderConfig): Promise<{
