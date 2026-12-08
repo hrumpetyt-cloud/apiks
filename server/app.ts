@@ -9,6 +9,7 @@ import { calculateRemainingQuotaPct, validateCustomEndpointUrl } from '../src/co
 import type { AIProviderConfig, AgentRoleId, ProviderProtocol, TranslationPack } from '../src/types/apiks';
 import { testProviderConnection } from './adapters';
 import { runFreeOrchestration } from './freeOrchestration';
+import { workspaceTask } from './workspaceAgent';
 import { secretVault } from './secretVault';
 import { platformStore } from './store';
 
@@ -407,6 +408,9 @@ export function createApiApp(): express.Express {
     platformStore.upsertLanguage(pack);
     res.json({ languages: platformStore.getLanguages() });
   });
+
+  // Authenticated, bounded workspace tasks. Global Firebase owner middleware applies.
+  app.post('/api/workspace/task', rateLimit(12, 60_000), workspaceTask);
 
   // Multi-Agent Orchestration SSE
   app.post('/api/orchestrate', rateLimit(40, 60_000), async (req, res) => {
