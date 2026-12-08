@@ -4,7 +4,7 @@ import type {AIProviderConfig} from '../types/apiks';
 import {RobotAvatar} from './RobotAvatar';
 import {apiFetch} from '../firebase/api';
 import {isWorkspaceTextName,referencedNames,wantsCreation,type ProposedFile} from '../core/workspaceActions';
-import {prepareDrive,authorizeDrive,disconnectDrive,listBackups,saveBackup,readBackup,type BackupInfo} from '../firebase/workspaceDrive';
+import {prepareDrive,authorizeDrive,disconnectDrive,listBackups,saveBackup,readBackup,chooseDriveFiles,importDriveText,uploadWorkspaceFile,type BackupInfo} from '../firebase/workspaceDrive';
 
 type Tool='files'|'notepad'|'browser'|'code'|'blender'|'unreal'|'settings'|'drive';
 type FileItem={id:string;folder:string;name:string;content:string;updated:string};
@@ -83,6 +83,8 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
   const [research,setResearch]=useState<SearchItem[]>([]);
   const [searching,setSearching]=useState(false);
   const [clientId,setClientId]=useState(()=>{try{return localStorage.getItem(storageKey+'.oauthClient')||'';}catch{return '';}});
+  const [pickerKey,setPickerKey]=useState(()=>{try{return localStorage.getItem(storageKey+'.pickerKey')||'';}catch{return '';}});
+  const [projectNumber,setProjectNumber]=useState(()=>{try{return localStorage.getItem(storageKey+'.projectNumber')||'';}catch{return '';}});
   const [gisReady,setGisReady]=useState(false);
   const [driveToken,setDriveToken]=useState<{token:string;expiresAt:number}|null>(null);
   const [backups,setBackups]=useState<BackupInfo[]>([]);
@@ -159,7 +161,7 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
       if(sensitive({id:'',folder:targetFolder,name:f.name,content:f.content,updated:''}))continue;
       let nextName=f.name;let i=2;
       const dot=f.name.lastIndexOf('.');
-      while(occupied.has(nextName.toLowerCase()))nextName=f.name.slice(0,dot).slice(0,70)+'-'+i+++f.name.slice(dot);
+      while(occupied.has(nextName.toLowerCase())){nextName=f.name.slice(0,dot).slice(0,70)+'-'+i+f.name.slice(dot);i++;}
       occupied.add(nextName.toLowerCase());
       nextFiles.push({id:uid(),folder:targetFolder,name:nextName,content:f.content,updated:stamp()});
     }
@@ -265,6 +267,41 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
   const token=driveToken&&driveToken.expiresAt>Date.now()?driveToken.token:null;
   async function driveAction(fn:(t:string)=>Promise<void>){if(!token){setStatus('Connect Google Drive first.');return;}setDriveBusy(true);try{await fn(token);}catch(e){setStatus(e instanceof Error?e.message:'Drive operation failed.');}finally{setDriveBusy(false);}}
   async function connect(){setDriveBusy(true);try{const result=await authorizeDrive(clientId.trim());setDriveToken(result);localStorage.setItem(storageKey+'.oauthClient',clientId.trim());setBackups(await listBackups(result.token));setStatus('Google Drive authorized for app-created files.');}catch(e){setStatus(e instanceof Error?e.message:'Drive connection failed.');}finally{setDriveBusy(false);}}
+  async function pickFromDrive(t:string){
+    localStorage.setItem(storageKey+'.pickerKey',pickerKey.trim());
+    localStorage.setItem(storageKey+'.projectNumber',projectNumber.trim());
+    const ids=await chooseDriveFiles(t,pickerKey.trim(),projectNumber.trim());
+    if(!ids.length)return;
+    const target=folder;
+    const imported:FileItem[]=[];const errors:string[]=[];
+    for(const id of ids){
+      try{
+        const f=await importDriveText(t,id);
+        const item={id:uid(),folder:target,name:fileName(f.name),content:f.content,updated:stamp()};
+        if(sensitive(item))throw Error('Potentially sensitive or unsupported file excluded.');
+        imported.push(item);
+      }catch(e){errors.push(e instanceof Error?e.message:'Import failed.');}
+    }
+    const current=workspaceRef.current;
+    if(current.files.length+imported.length>200)throw Error('Workspace file limit reached.');
+    if(imported.length){
+      const next=normalize({...current,files:[...imported,...current.files]});
+      localStorage.setItem(storageKey,JSON.stringify(next));workspaceRef.current=next;setWorkspace(next);
+      setSelected(imported.map(f=>f.id));setTool('files');
+      imported.forEach(f=>logAction('Imported from Drive: '+f.name));
+    }
+    setStatus('Imported '+imported.length+' file(s).'+(errors.length?' '+errors.join('; '):''));
+  }
+  async function sendFilesToDrive(t:string,files:FileItem[]){
+    if(!files.length){setStatus('Select files first.');return;}
+    if(!window.confirm('Create '+files.length+' new private Drive file(s) in your APIK workspace folder? Existing files will not be overwritten.'))return;
+    let count=0;const errors:string[]=[];
+    for(const f of files.slice(0,20)){
+      try{if(sensitive(f))throw Error('Sensitive or unsupported file excluded: '+f.name);await uploadWorkspaceFile(t,f.folder,f.name,f.content);count++;logAction('Uploaded to Drive: '+f.folder+'/'+f.name);}
+      catch(e){errors.push(e instanceof Error?e.message:'Upload failed.');}
+    }
+    setStatus('Uploaded '+count+' file(s).'+(errors.length?' '+errors.join('; '):''));
+  }
   const toolName=apps.find(x=>x.id===tool)?.name||tool;
   const agentAnimation=busy?(tool==='browser'?'searching':tool==='code'||tool==='blender'||tool==='unreal'?'coding':'writing'):answer?'finishing':'idle';
   return <section className={full?'fixed inset-2 z-[70] overflow-y-auto rounded-xl border border-yellow-500/60 bg-[#080808] p-3':'rounded-2xl border border-yellow-500/30 bg-[#080808] p-3 lg:p-5'} style={{borderColor:workspace.accent+'66'}}>
@@ -283,7 +320,7 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
         <div className="p-3 sm:p-4 min-h-[530px] space-y-3">
           {tool==='files'&&<>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">{folders.map(id=><button key={id} onClick={()=>setFolder(id)} className={'rounded-xl border p-3 text-left '+(folder===id?'border-yellow-500 bg-yellow-500/10':'border-neutral-800 bg-[#141414]')}><Folder size={28} color={workspace.accent}/><div className="text-sm capitalize mt-1">{id}</div><div className="text-xs text-neutral-500">{workspace.files.filter(f=>f.folder===id).length} files</div></button>)}</div>
-            <div className="flex flex-wrap gap-2"><button className={primary} onClick={()=>newFile()}><Plus size={14}/> New text file</button><button className={button} onClick={()=>importRef.current?.click()}><Upload size={14}/> Import files</button></div>
+            <div className="flex flex-wrap gap-2"><button className={primary} onClick={()=>newFile()}><Plus size={14}/> New text file</button><button className={button} onClick={()=>importRef.current?.click()}><Upload size={14}/> Import files</button><button className={button} disabled={driveBusy||busy} onClick={()=>setTool('drive')}><HardDrive size={14}/> Google Drive</button>{token&&<button className={button} disabled={driveBusy||busy||!chosen.length} onClick={()=>void driveAction(t=>sendFilesToDrive(t,chosen))}>Upload selected to Drive</button>}</div>
             {visible.length===0&&<p className="text-neutral-500 text-sm">This folder is empty. Create a file or import text from your computer or Google Drive.</p>}
             {visible.map(f=><div key={f.id} className="flex items-center gap-2 border border-neutral-800 rounded-lg p-2"><input type="checkbox" checked={selected.includes(f.id)} onChange={()=>setSelected(v=>v.includes(f.id)?v.filter(x=>x!==f.id):[...v,f.id])} aria-label={'Include '+f.name+' in AI task'}/><button className="min-w-0 flex-1 text-left text-sm truncate" onClick={()=>openFile(f)}><FileText className="inline mr-2" size={15}/>{f.name}</button><button className={button} title="Download" onClick={()=>download(f.name,f.content)}><Download size={14}/></button><button className={button} title="Delete file" onClick={()=>{if(window.confirm('Delete '+f.name+'?')){setWorkspace(p=>({...p,files:p.files.filter(x=>x.id!==f.id)}));setSelected(p=>p.filter(x=>x!==f.id));if(active===f.id){setActive(null);setDraft('');}}}}><Trash2 size={14}/></button></div>)}
           </>}
@@ -314,9 +351,16 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
           {tool==='drive'&&<>
             <h3 className="font-semibold">Google Drive storage</h3><p className="text-sm text-neutral-400">Back up folders, files, personal instructions and workspace task history. Drive access is limited to files created by or explicitly authorized for this app. No account password is required.</p>
             <label className="block text-xs text-neutral-400">Google Web OAuth client ID (not a secret)<input className={field+' mt-1'} value={clientId} onChange={e=>setClientId(e.target.value)} placeholder="…apps.googleusercontent.com" autoComplete="off"/></label>
-            <p className="text-xs text-neutral-500">Enable Drive API and configure a Web OAuth client with this site's HTTPS origin. Google must approve the sign-in or allow your test account. The Firebase login remains separate.</p>
+            <p className="text-xs text-neutral-500">Connect using a Web OAuth client from a Google Cloud project you own or are authorized to manage. Its authorized origin must match this site. Google consent and the Firebase login are separate.</p>
+            <details className="rounded-lg border border-neutral-800 p-3 text-xs"><summary className="cursor-pointer text-yellow-300">Google Drive setup · one time</summary><ol className="list-decimal pl-5 space-y-2 mt-2 text-neutral-300"><li>Enable Google Drive API and Google Picker API in your Google Cloud project.</li><li>Create a Web OAuth client. Add <code className="text-yellow-300">{window.location.origin}</code> to Authorized JavaScript origins. Configure your consent screen and approved test account if required.</li><li>Copy the OAuth client ID here (not the client secret).</li><li>For the file picker, enter the project number and a browser API key restricted to Drive and Picker APIs and your website plus https://docs.google.com/*.</li></ol><a className="inline-flex mt-3 text-yellow-300" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Open Google Cloud credentials</a></details>
             <div className="flex flex-wrap gap-2"><button className={primary} disabled={!gisReady||driveBusy||!clientId.trim()} onClick={()=>void connect()}><HardDrive size={14}/> {token?'Reconnect':'Connect Drive'}</button>{token&&<button className={button} onClick={()=>{disconnectDrive(token);setDriveToken(null);setBackups([]);setStatus('Drive disconnected.');}}>Disconnect</button>}</div>
             <div className="flex flex-wrap gap-2"><button className={button} disabled={!token||driveBusy} onClick={()=>void driveAction(async t=>{if(!window.confirm('Upload a private backup of this workspace to your Google Drive?'))return;await saveBackup(t,workspace);setBackups(await listBackups(t));setStatus('Backup saved to Google Drive.');})}><Save size={14}/> Save to Drive</button><button className={button} disabled={!token||driveBusy} onClick={()=>void driveAction(async t=>{setBackups(await listBackups(t));setStatus('Backup list refreshed.');})}><RefreshCw size={14}/> Refresh backups</button></div>
+            <div className="border-t border-neutral-800 pt-3 space-y-2"><h4 className="font-semibold text-sm">Import existing Drive files</h4><p className="text-xs text-neutral-400">Choose individual files in Google's picker. Text/code files and Google Docs text exports are supported. Each file is imported into the current workspace folder.</p>
+              <label className="block text-xs text-neutral-400">Restricted browser API key<input className={field+' mt-1'} value={pickerKey} onChange={e=>setPickerKey(e.target.value)} autoComplete="off" placeholder="Google Picker browser key"/></label>
+              <label className="block text-xs text-neutral-400">Cloud project number<input className={field+' mt-1'} value={projectNumber} onChange={e=>setProjectNumber(e.target.value)} placeholder="Numeric project number"/></label>
+              <button className={primary} disabled={!token||driveBusy||busy||!pickerKey.trim()||!projectNumber.trim()} onClick={()=>void driveAction(pickFromDrive)}><Folder size={14}/> Choose files from Drive</button>
+              <button className={button} disabled={!token||driveBusy||busy||!chosen.length} onClick={()=>void driveAction(t=>sendFilesToDrive(t,chosen))}><Upload size={14}/> Upload selected workspace files</button>
+            </div>
             {backups.map(f=><div key={f.id} className="flex items-center gap-2 rounded-lg border border-neutral-800 p-2"><span className="flex-1 truncate text-xs">{f.name}</span><button className={button} disabled={driveBusy||!token} onClick={()=>void driveAction(async t=>restore(await readBackup(t,f)))}>Restore</button></div>)}
             <div className="border-t border-neutral-800 pt-3"><h4 className="text-sm font-semibold">Manual backup — works without OAuth</h4><div className="flex flex-wrap gap-2 mt-2"><button className={button} onClick={()=>download('APIKs-workspace.json',JSON.stringify(workspace,null,2),'application/json')}><Download size={14}/> Export JSON</button><button className={button} onClick={()=>restoreRef.current?.click()}><Upload size={14}/> Import backup</button><a className={button} href="https://drive.google.com/" target="_blank" rel="noopener noreferrer">Open Drive <ExternalLink size={14}/></a></div></div>
           </>}
