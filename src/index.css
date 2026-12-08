@@ -152,3 +152,17 @@
   background-image: radial-gradient(rgba(255, 214, 0, 0.08) 1px, transparent 1px);
   background-size: 24px 24px;
 }
+
+/* APIK's agent motion, tied to pending and actual execution states. */
+@keyframes apiksWalk { 0%,100% {transform:translateY(0)} 50% {transform:translateY(-2px)} }
+@keyframes apiksLimb { 0%,100% {transform:rotate(-17deg)} 50% {transform:rotate(17deg)} }
+@keyframes apiksTool { 0%,100% {transform:rotate(-6deg)} 50% {transform:rotate(9deg)} }
+.apiks-walk {animation:apiksWalk .7s ease-in-out infinite}
+.apiks-arm-l,.apiks-arm-r,.apiks-leg-l,.apiks-leg-r {transform-box:view-box}
+.apiks-arm-l {transform-origin:16px 43px}
+.apiks-arm-r {transform-origin:48px 43px}
+.apiks-leg-l {transform-origin:26px 56px}
+.apiks-leg-r {transform-origin:38px 56px}
+.apiks-walk .apiks-leg-l,.apiks-walk .apiks-arm-r {animation:apiksLimb .7s ease-in-out infinite}
+.apiks-walk .apiks-leg-r,.apiks-walk .apiks-arm-l {animation:apiksLimb .7s ease-in-out infinite reverse}
+.apiks-tool .apiks-arm-r {animation:apiksTool .8s ease-in-out infinite}
