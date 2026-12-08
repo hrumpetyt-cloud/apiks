@@ -270,7 +270,7 @@ export default function App() {
     const tracked=all.length>0;
     return {...p,roles:Array.isArray(roleOverrides[p.id])?roleOverrides[p.id]:p.roles,
       quota:{...p.quota,...(tracked&&p.quota.quotaSource==='unknown'?{rpdUsed:daily.length,tpdUsed:daily.reduce((n,u)=>n+(u.tokens??0),0),monthlySpentUsd:monthly.reduce((n,u)=>n+(u.estimatedCostUsd??0),0)}:{})},
-      stats:tracked?{...p.stats,successfulTasks:all.filter(u=>u.status==='success').length,failedTasks:all.filter(u=>u.status==='error').length,totalTokens:all.reduce((n,u)=>n+(u.tokens??0),0),avgResponseTimeMs:Math.round(all.reduce((n,u)=>n+u.latencyMs,0)/all.length)}:p.stats};
+      stats:tracked?{...p.stats,successfulTasks:all.filter(u=>u.status==='success').length,failedTasks:all.filter(u=>u.status==='error').length,totalTokens:all.reduce((n,u)=>n+(u.tokens??0),0),totalEstimatedCostUsd:all.reduce((n,u)=>n+(u.estimatedCostUsd??0),0),totalActualCostUsd:all.every(u=>u.actualCostUsd!==null)?all.reduce((n,u)=>n+(u.actualCostUsd??0),0):null,avgResponseTimeMs:Math.round(all.reduce((n,u)=>n+u.latencyMs,0)/all.length)}:p.stats};
   }),[providers,roleOverrides,usageHistory]);
   const saveRoles = (id: string, roles: AgentRoleId[]) => {
     if (!user || isRunning) return;
@@ -620,7 +620,7 @@ export default function App() {
               };
             }
           }
-          setRuntimeMap(errMap);
+          setRuntimeMap(prev=>({...prev,...errMap}));
           const errSummary: ExecutionSummary = {
             runId,
             isDemo: false,
@@ -849,7 +849,7 @@ export default function App() {
         addNotification(err instanceof Error ? err.message : 'Stream disconnected.');
       }
     } finally {
-      setRuntimeMap(prev=>Object.fromEntries(Object.entries(prev).map(([id,r])=>[id,['waiting','thinking','coding','checking_info','connecting_results','recovering'].includes(r.animation)?{...r,animation:'idle' as const,currentTask:'Ready for another request',connected:false,progress:0}:r])));
+      setRuntimeMap(prev=>Object.fromEntries(Object.entries(prev).map(([id,r])=>[id,['waiting','thinking','coding','checking_info','connecting_results','recovering'].includes(r.animation)?{...r,animation:r.retryAt&&r.retryAt>Date.now()?'losing_connection' as const:'idle' as const,currentTask:r.retryAt&&r.retryAt>Date.now()?'Cooldown active':'Ready for another request',connected:false,progress:0}:r])));
       setIsRunning(false);
       setActiveRunId(null);
     }
@@ -868,12 +868,12 @@ export default function App() {
     return chats.filter((c) => !q || c.title.toLowerCase().includes(q));
   }, [chats, searchQuery]);
 
-  const activeProvidersCount = providers.filter(isProviderAvailable).length;
+  const activeProvidersCount = providers.filter(p=>isProviderAvailable(p)&&runtimeMap[p.id]?.animation!=='losing_connection').length;
   const totalDailyUsed = usageHistory.daily.length;
   const dailyTokens = usageHistory.daily.reduce((n,u)=>n+(u.tokens??0),0);
   const totalDailyLimit = providers.reduce((s, p) => s + p.quota.rpdLimit, 0);
   const dailyUsagePct =
-    totalDailyLimit > 0 ? Math.min(100, Math.round((totalDailyUsed / totalDailyLimit) * 100)) : null;
+    totalDailyLimit > 0 && providers.filter(isProviderAvailable).every(p=>p.quota.rpdLimit>0&&p.quota.quotaSource==='verified') ? Math.min(100, Math.round((totalDailyUsed / totalDailyLimit) * 100)) : null;
 
   const modeButtons: Array<{ id: OperatingMode; label: string; icon: React.ReactNode }> = [
     { id: 'web_work', label: t('mode_web_work', 'Web & Work'), icon: <Briefcase className="w-4 h-4" /> },
