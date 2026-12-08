@@ -153,7 +153,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                     return isApiError ? (
                       <div className="flex items-center gap-2 text-xs text-[#FF6B6B] font-semibold">
                         <AlertTriangle className="w-4 h-4 text-[#FF453A]" />
-                        <span>API Error — No API Key Connected</span>
+                        <span>API request failed</span>
                       </div>
                     ) : (
                       <div className="flex items-center gap-2 text-xs text-neutral-400">
