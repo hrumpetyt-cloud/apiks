@@ -34,7 +34,7 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
   const half = Math.ceil(providers.length / 2);
   const leftAgents = providers.slice(0, half);
   const rightAgents = providers.slice(half);
-  const activeCount = providers.filter(isProviderAvailable).length;
+  const activeCount = providers.filter(p=>isProviderAvailable(p)&&runtimeMap[p.id]?.animation!=='losing_connection').length;
 
   const renderAgentCard = (provider: AIProviderConfig, idx: number, side: 'left' | 'right') => {
     const rt = runtimeMap[provider.id];
@@ -66,7 +66,7 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
         ? 'apple-glass-gold border-[#FFD600] shadow-[0_0_28px_rgba(255,214,0,0.22)]'
         : 'apple-glass hover:border-[#FFD600]/55';
 
-    const quotaDisplay = failed ? (rt?.currentTask || 'Request failed') : missingKey
+    const quotaDisplay = rt?.retryAt ? 'Cooldown until '+new Date(rt.retryAt).toLocaleTimeString() : failed ? (rt?.currentTask || 'Request failed') : missingKey
       ? t('error_no_key', 'ERROR · No API Key')
       : provider.status === 'offline'
         ? t('offline', 'Offline')
@@ -148,8 +148,8 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
                 {available
                   ? isWorking
                     ? `${rt?.progress ?? 0}%`
-                    : provider.stats.successfulTasks > 0 ? 'OK' : 'SET'
-                  : 'ERROR'}
+                    : rt?.animation==='idle'&&!rt.connected?'READY':provider.stats.successfulTasks > 0 ? 'OK' : 'SET'
+                  : rt?.retryAt?'WAIT':'ERROR'}
               </span>
             </div>
           </div>
@@ -192,8 +192,8 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
   const statusLabel = isDemo
     ? 'DEMO SIMULATION'
     : activeCount > 0
-      ? `LIVE · ${activeCount} CONNECTED`
-      : 'API ERROR · NO KEYS CONNECTED';
+      ? `READY · ${activeCount} AVAILABLE`
+      : 'NO AGENTS READY';
 
   return (
     <section
