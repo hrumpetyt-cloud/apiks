@@ -38,10 +38,11 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
 
   const renderAgentCard = (provider: AIProviderConfig, idx: number, side: 'left' | 'right') => {
     const rt = runtimeMap[provider.id];
-    const available = isProviderAvailable(provider);
+    const failed = rt?.animation === 'losing_connection';
+    const available = isProviderAvailable(provider) && !failed;
     const missingKey = !provider.hasSecret;
     const pct = provider.quota.remainingPct;
-    const animation = !available ? 'out_of_quota' : rt?.animation ?? 'idle';
+    const animation = rt?.animation === 'losing_connection' ? rt.animation : !available ? 'out_of_quota' : rt?.animation ?? 'idle';
     const isWorking =
       available &&
       rt &&
@@ -65,15 +66,15 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
         ? 'apple-glass-gold border-[#FFD600] shadow-[0_0_28px_rgba(255,214,0,0.22)]'
         : 'apple-glass hover:border-[#FFD600]/55';
 
-    const quotaDisplay = missingKey
+    const quotaDisplay = failed ? (rt?.currentTask || 'Request failed') : missingKey
       ? t('error_no_key', 'ERROR · No API Key')
       : provider.status === 'offline'
         ? t('offline', 'Offline')
         : provider.quota.rpdLimit > 0 && pct !== null
           ? `${pct}% (${Math.max(0, provider.quota.rpdLimit - provider.quota.rpdUsed).toLocaleString()} / ${provider.quota.rpdLimit.toLocaleString()})`
-          : `${provider.quota.rpdUsed} reqs · ${t('key_connected', 'LIVE · Connected')}`;
+          : `${provider.quota.rpdUsed} reqs · ${provider.stats.successfulTasks > 0 ? 'Response verified' : 'Key configured'}`;
 
-    const primaryRole = rt?.currentRole || provider.roles[0] || 'worker';
+    const primaryRole = (isRunning ? rt?.currentRole : undefined) || provider.roles[0] || 'unassigned';
     const latencyText =
       rt?.responseTimeMs || provider.stats.avgResponseTimeMs
         ? `~${((rt?.responseTimeMs || provider.stats.avgResponseTimeMs) / 1000).toFixed(1)}s`
@@ -146,8 +147,8 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
               >
                 {available
                   ? isWorking
-                    ? `${rt?.progress || 50}%`
-                    : t('active', 'Connected')
+                    ? `${rt?.progress ?? 0}%`
+                    : provider.stats.successfulTasks > 0 ? 'OK' : 'SET'
                   : 'ERROR'}
               </span>
             </div>
@@ -287,15 +288,10 @@ export const CoreNetworkHub: React.FC<CoreNetworkHubProps> = ({
                     ? '#35D96B'
                     : '#FFD600';
             return (
-              <motion.circle
-                key={pt.id}
-                r="5.5"
-                fill={color}
-                filter="url(#apiks-glow)"
-                initial={{ cx: from.x, cy: from.y, opacity: 1 }}
-                animate={{ cx: to.x, cy: to.y, opacity: 0.15 }}
-                transition={{ duration: 0.85, ease: 'easeInOut' }}
-              />
+              <motion.g key={pt.id} initial={{x:from.x,y:from.y,opacity:1}} animate={{x:to.x,y:to.y,opacity:0.25}} transition={{duration:0.85,ease:'easeInOut'}}>
+                <rect x={-9} y={-7} width={18} height={14} rx={3} fill="#090909" stroke={color} strokeWidth={2} filter="url(#apiks-glow)"/>
+                <path d="M-5 -3 H5 M-5 1 H5 M-5 4 H1" stroke={color} strokeWidth={1.4}/>
+              </motion.g>
             );
           })}
         </svg>
