@@ -19,12 +19,15 @@ import {
   X,
 } from 'lucide-react';
 import { isProviderAvailable } from '../core/logic';
+import { CORE_ROLES } from '../core/constants';
 import {
   type DriveUploadResult,
   uploadZipToGoogleDrive,
 } from '../firebase/client';
 import type {
   AIProviderConfig,
+  AgentRoleId,
+  AgentRuntimeState,
   CouncilMessage,
   OperatingMode,
   WorkspaceProject,
@@ -36,9 +39,15 @@ import { RobotAvatar } from './RobotAvatar';
 export const AgentInspectorModal: React.FC<{
   provider: AIProviderConfig | null;
   onClose: () => void;
-}> = ({ provider, onClose }) => {
+  runtime?: AgentRuntimeState;
+  canEdit: boolean;
+  onSaveRoles: (id: string, roles: AgentRoleId[]) => void;
+}> = ({ provider, onClose, runtime, canEdit, onSaveRoles }) => {
+  const [draft, setDraft] = useState<AgentRoleId[]>([]);
+  React.useEffect(() => { setDraft(provider?.roles || []); }, [provider?.id, provider?.roles.join(',')]);
   if (!provider) return null;
-  const available = isProviderAvailable(provider);
+  const failed = runtime?.animation === 'losing_connection';
+  const available = isProviderAvailable(provider) && !failed;
   const missingKey = !provider.hasSecret;
   return (
     <div
@@ -47,12 +56,12 @@ export const AgentInspectorModal: React.FC<{
       aria-label={`${provider.name} Inspector`}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
     >
-      <div className="max-w-xl w-full rounded-[24px] apple-glass-gold p-6 space-y-4">
+      <div className="max-w-2xl w-full max-h-[90vh] overflow-y-auto rounded-[24px] apple-glass-gold p-6 space-y-4">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
             <RobotAvatar
               remainingPct={provider.quota.remainingPct}
-              animation={available ? 'idle' : 'out_of_quota'}
+              animation={runtime?.animation || (available ? 'idle' : 'out_of_quota')}
               size={58}
               label={provider.name}
               hasError={!available}
@@ -68,7 +77,7 @@ export const AgentInspectorModal: React.FC<{
                       : 'bg-[#FF3030]/15 text-[#FF453A]'
                   }`}
                 >
-                  {available ? 'CONNECTED' : missingKey ? 'ERROR · NO API KEY' : 'OFFLINE'}
+                  {failed ? 'REQUEST FAILED' : available ? provider.stats.successfulTasks > 0 ? 'VERIFIED RESPONSE' : 'KEY CONFIGURED' : missingKey ? 'NO API KEY' : 'OFFLINE'}
                 </span>
               </div>
               <p className="text-xs font-mono text-neutral-400 mt-0.5">
@@ -86,6 +95,7 @@ export const AgentInspectorModal: React.FC<{
           </button>
         </div>
 
+        {failed && <div role="alert" className="rounded-xl border border-red-500/40 bg-red-950/30 p-3 text-xs text-red-300">{runtime?.currentTask || 'Provider request failed.'}</div>}
         {missingKey && (
           <div className="rounded-xl border border-[#FF453A]/40 bg-[#FF453A]/10 p-3 text-xs text-[#FF8A8A]">
             API key is not connected for <strong>{provider.name}</strong> ({provider.secretRef}). Configure it in server environment variables or <strong>/admin</strong> to activate this agent.
@@ -98,7 +108,7 @@ export const AgentInspectorModal: React.FC<{
             <div className="font-mono tabular-nums text-white font-semibold mt-0.5">
               {provider.quota.rpmLimit > 0
                 ? `${provider.quota.rpmUsed} / ${provider.quota.rpmLimit}`
-                : `${provider.quota.rpmUsed} (Unbounded)`}
+                : `${provider.quota.rpmUsed} (limit unknown)`}
             </div>
           </div>
           <div className="rounded-xl bg-black/50 border border-white/[0.08] p-2.5">
@@ -127,16 +137,15 @@ export const AgentInspectorModal: React.FC<{
         </div>
 
         <div className="space-y-1.5 text-xs">
-          <div className="text-neutral-400 font-semibold">Assigned CORE Roles</div>
-          <div className="flex flex-wrap gap-1.5">
-            {provider.roles.map((r) => (
-              <span
-                key={r}
-                className="px-2.5 py-1 rounded-lg bg-black/50 border border-white/[0.08] text-[#FFF59D] capitalize"
-              >
-                {r.replace('_', ' ')}
-              </span>
-            ))}
+          <div className="flex items-center justify-between gap-2"><span className="text-neutral-300 font-semibold">Assigned CORE Roles</span><span className="text-neutral-500">Select multiple</span></div>
+          <div className="flex flex-wrap gap-2">
+            {CORE_ROLES.map(role => <button key={role.id} type="button" disabled={!canEdit} title={role.description} aria-pressed={draft.includes(role.id)}
+              onClick={() => setDraft(prev => prev.includes(role.id) ? prev.filter(r => r !== role.id) : [...prev, role.id])}
+              className={'px-2.5 py-1.5 rounded-lg border text-xs transition-colors disabled:opacity-60 ' + (draft.includes(role.id) ? 'bg-[#FFD600] text-black border-[#FFD600]' : 'bg-black/50 border-neutral-700 text-neutral-300 hover:border-[#FFD600]')}>{role.name}</button>)}
+          </div>
+          <div className="flex items-center justify-between flex-wrap gap-2 pt-2">
+            <span className="text-neutral-500">{canEdit ? 'Saved for this account on this browser; applied to each request.' : 'Sign in and finish the active run to edit roles.'}</span>
+            <button type="button" disabled={!canEdit} onClick={() => onSaveRoles(provider.id,draft)} className="px-3 py-2 rounded-lg bg-[#FFD600] text-black font-semibold disabled:opacity-40">Save roles</button>
           </div>
         </div>
 
