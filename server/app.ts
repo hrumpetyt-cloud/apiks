@@ -8,7 +8,7 @@ import JSZip from 'jszip';
 import { calculateRemainingQuotaPct, validateCustomEndpointUrl } from '../src/core/logic';
 import type { AIProviderConfig, AgentRoleId, ProviderProtocol, TranslationPack } from '../src/types/apiks';
 import { testProviderConnection } from './adapters';
-import { runOrchestration } from './orchestrator';
+import { runFreeOrchestration } from './freeOrchestration';
 import { secretVault } from './secretVault';
 import { platformStore } from './store';
 
@@ -442,7 +442,7 @@ export function createApiApp(): express.Express {
       platformStore.clearRunController(effectiveRunId);
     });
 
-    await runOrchestration(
+    await runFreeOrchestration(
       {
         runId: effectiveRunId,
         prompt,
