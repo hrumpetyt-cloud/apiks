@@ -3,6 +3,7 @@ import {Monitor,Folder,FileText,Code2,Globe,Box,HardDrive,Settings,Plus,Download
 import type {AIProviderConfig} from '../types/apiks';
 import {RobotAvatar} from './RobotAvatar';
 import {apiFetch} from '../firebase/api';
+import {isWorkspaceTextName,referencedNames,wantsCreation,type ProposedFile} from '../core/workspaceActions';
 import {prepareDrive,authorizeDrive,disconnectDrive,listBackups,saveBackup,readBackup,type BackupInfo} from '../firebase/workspaceDrive';
 
 type Tool='files'|'notepad'|'browser'|'code'|'blender'|'unreal'|'settings'|'drive';
@@ -10,7 +11,8 @@ type FileItem={id:string;folder:string;name:string;content:string;updated:string
 type Entry={id:string;agent:string;tool:string;task:string;model:string;tokens:number;tokenSource:string;estimatedCostUsd:number;actualCostUsd:number|null;at:string};
 type Workspace={version:1;files:FileItem[];profiles:Record<string,string>;history:Entry[];displayName:string;accent:string};
 type SearchItem={title:string;pageid:number;snippet:string};
-type Answer={answer:string;providerId:string;model:string;tokens:number;tokenSource:string;estimatedCostUsd:number;actualCostUsd:number|null;latencyMs:number};
+type Answer={answer:string;providerId:string;model:string;tokens:number;tokenSource:string;estimatedCostUsd:number;actualCostUsd:number|null;latencyMs:number;files?:ProposedFile[]};
+type AgentResult={name:string;id:string;result?:Answer;error?:string};
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,10);
 const stamp=()=>new Date().toISOString();
 const folders=['shared','gemini','groq','openrouter','chatgpt','claude','deepseek','mistral','grok'];
@@ -63,6 +65,14 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
   const [status,setStatus]=useState('');
   const [full,setFull]=useState(false);
   const [agent,setAgent]=useState('groq');
+  const [together,setTogether]=useState(false);
+  const [autoCreate,setAutoCreate]=useState(true);
+  const [agentResults,setAgentResults]=useState<AgentResult[]>([]);
+  const [createdFiles,setCreatedFiles]=useState<string[]>([]);
+  const [activity,setActivity]=useState<string[]>([]);
+  const workspaceRef=useRef(workspace);
+  workspaceRef.current=workspace;
+  const logAction=(line:string)=>setActivity(prev=>[new Date().toLocaleTimeString()+' · '+line,...prev].slice(0,25));
   const [task,setTask]=useState('');
   const [selected,setSelected]=useState<string[]>([]);
   const [answer,setAnswer]=useState<Answer|null>(null);
@@ -83,8 +93,18 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
   const ready=providers.filter(p=>p.hasSecret&&p.status==='enabled'&&(p.quota.remainingPct===null||p.quota.remainingPct>0)&&p.capabilities.isFreeTier&&['gemini','groq','openrouter'].includes(p.id));
   const activeAgent=ready.find(p=>p.id===agent)||ready[0];
   const visible=workspace.files.filter(f=>f.folder===folder);
-  const chosen=workspace.files.filter(f=>selected.includes(f.id));
-  const context=chosen.map(f=>f.folder+'/'+f.name+'\n'+f.content).join('\n\n').slice(0,15000);
+  const explicitNames=referencedNames(task);
+  const automatic=explicitNames.flatMap(n=>{
+    const candidates=workspace.files.filter(f=>f.name.toLowerCase()===n);
+    const local=candidates.filter(f=>f.folder===folder);
+    return local.length===1?local:candidates.length===1?candidates:[];
+  });
+  const unresolved=explicitNames.filter(n=>!workspace.files.some(f=>f.name.toLowerCase()===n&&(selected.includes(f.id)||automatic.some(a=>a.id===f.id))));
+  const candidateFiles=workspace.files.filter(f=>selected.includes(f.id)||automatic.some(a=>a.id===f.id));
+  const sensitive=(f:FileItem)=>!isWorkspaceTextName(f.name)||/(?:gsk_[A-Za-z0-9]{20,}|sk-(?:ant-|or-)?[A-Za-z0-9_-]{20,}|AQ\.[A-Za-z0-9_-]{20,}|mstrl_[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{25,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/.test(f.content);
+  const chosen=candidateFiles.filter(f=>!sensitive(f));
+  const excluded=candidateFiles.length-chosen.length;
+  const context=chosen.map(f=>'FILE '+f.folder+'/'+f.name+' ('+f.content.length+' chars)\n'+f.content).join('\n\n').slice(0,15000);
   const researchContext=research.map(r=>r.title+' (https://en.wikipedia.org/?curid='+r.pageid+')\n'+r.snippet).join('\n\n').slice(0,3000);
   const historyTotal=workspace.history.reduce((n,x)=>n+x.tokens,0);
   useEffect(()=>{try{localStorage.setItem(storageKey,JSON.stringify(workspace));}catch{setStatus('Local storage full. Export a backup.');}},[workspace,storageKey]);
@@ -129,22 +149,118 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
       setSearchResults(results);setStatus(results.length?'Select useful results to include in an AI task.':'No search results.');
     }catch(e){setStatus(e instanceof Error?e.message:'Search unavailable.');}finally{setSearching(false);}
   }
+  function storeGeneratedFiles(result:Answer,targetFolder:string):string[]{
+    const proposed=Array.isArray(result.files)?result.files.slice(0,5):[];
+    const current=workspaceRef.current;
+    const occupied=new Set(current.files.filter(f=>f.folder===targetFolder).map(f=>f.name.toLowerCase()));
+    const nextFiles:FileItem[]=[];
+    for(const f of proposed){
+      if(!f||typeof f.name!=='string'||typeof f.content!=='string'||!isWorkspaceTextName(f.name)||f.content.length>fileLimit)continue;
+      if(sensitive({id:'',folder:targetFolder,name:f.name,content:f.content,updated:''}))continue;
+      let nextName=f.name;let i=2;
+      const dot=f.name.lastIndexOf('.');
+      while(occupied.has(nextName.toLowerCase()))nextName=f.name.slice(0,dot).slice(0,70)+'-'+i+++f.name.slice(dot);
+      occupied.add(nextName.toLowerCase());
+      nextFiles.push({id:uid(),folder:targetFolder,name:nextName,content:f.content,updated:stamp()});
+    }
+    if(!nextFiles.length)return [];
+    if(current.files.length+nextFiles.length>200)throw Error('Workspace file limit reached.');
+    const next=normalize({...current,files:[...nextFiles,...current.files]});
+    localStorage.setItem(storageKey,JSON.stringify(next));
+    workspaceRef.current=next;setWorkspace(next);
+    setFolder(targetFolder);setTool('files');
+    setSelected(nextFiles.map(f=>f.id));
+    const names=nextFiles.map(f=>targetFolder+'/'+f.name);
+    setCreatedFiles(names);names.forEach(n=>logAction('Created '+n));
+    return names;
+  }
   async function runAgent(){
     if(busy||!activeAgent||!task.trim())return;
-    if((chosen.length||research.length)&&!window.confirm('Send the selected text and research excerpts to '+activeAgent.name+'? Do not include passwords, API keys or personal information.'))return;
-    setBusy(true);setAnswer(null);setPhase('Reading selected context');setStatus('');
+    const participants=together?ready.slice(0,3):[activeAgent];
+    const create=autoCreate&&wantsCreation(task);
+    const targetFolder=together?'shared':folders.includes(activeAgent.id)?activeAgent.id:'shared';
+    const names=participants.map(p=>p.name).join(', ');
+    const contextDescription=chosen.map(f=>f.folder+'/'+f.name).join(', ');
+    if((chosen.length||research.length||create)&&!window.confirm(
+      'Run task with '+names+'?'+(chosen.length?'\nSend file contents: '+contextDescription:'')+
+      (research.length?'\nSend '+research.length+' selected research excerpts.':'')+
+      (create?'\nAllow new text/code files in '+targetFolder+' (no overwrite, deletion or execution).':'')+
+      '\nDo not send passwords, API keys or personal information.'))return;
+    setBusy(true);setAnswer(null);setAgentResults([]);setCreatedFiles([]);setPhase('Reading workspace context');setStatus('');
+    logAction('Started '+(together?'Together: '+names:activeAgent.name));
+    chosen.forEach(f=>logAction('Read '+f.folder+'/'+f.name));
+    if(unresolved.length)logAction('Not found or ambiguous: '+unresolved.join(', '));
+    if(excluded)logAction('Excluded '+excluded+' potentially sensitive or unsupported files');
     const controller=new AbortController();abortRef.current=controller;
-    const timeout=setTimeout(()=>controller.abort(),25000);
-    try{
-      setPhase('Working on '+tool);
-      const res=await apiFetch('/api/workspace/task',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify({providerId:activeAgent.id,purpose:tool==='settings'||tool==='drive'?'files':tool,task:task.slice(0,8000),preferences:workspace.profiles[activeAgent.id]||'',context:context+'\n'+researchContext,language})});
+    const timeout=setTimeout(()=>controller.abort(),together?55000:25000);
+    const history:Entry[]=[];
+    const purpose=tool==='settings'||tool==='drive'?'files':tool;
+    const runTask=task.slice(0,8000);
+    const fileContext='Available approved file content (may be truncated to 15,000 characters):\n'+context+
+      '\nUnavailable/ambiguous explicitly named files: '+(unresolved.join(', ')||'none')+
+      '\nSelected research:\n'+researchContext;
+    async function requestAgent(p:AIProviderConfig,peerDrafts='',isConnector=false):Promise<Answer>{
+      const res=await apiFetch('/api/workspace/task',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify({
+        providerId:p.id,purpose,task:runTask,preferences:workspace.profiles[p.id]||'',
+        context:fileContext,language,createFiles:create,peerDrafts,
+      })});
       const data=await res.json().catch(()=>({error:'Unexpected backend response.'}));
       if(!res.ok||typeof data.answer!=='string')throw Error(data.error||'HTTP '+res.status);
-      const result=data as Answer;setAnswer(result);setPhase('Draft ready — review before saving');
-      const entry:Entry={id:uid(),agent:activeAgent.id,tool,task:task.slice(0,200),model:result.model,tokens:result.tokens,tokenSource:result.tokenSource,estimatedCostUsd:result.estimatedCostUsd,actualCostUsd:result.actualCostUsd,at:stamp()};
-      setWorkspace(prev=>({...prev,history:[entry,...prev.history].slice(0,100)}));
-    }catch(e){setPhase('');setStatus(controller.signal.aborted?'Request stopped or timed out.':e instanceof Error?e.message:'Agent request failed.');}
-    finally{clearTimeout(timeout);setBusy(false);abortRef.current=null;}
+      const result=data as Answer;
+      history.push({id:uid(),agent:p.id,tool:isConnector?'connector':tool,task:runTask.slice(0,200),model:result.model,tokens:result.tokens,tokenSource:result.tokenSource,estimatedCostUsd:result.estimatedCostUsd,actualCostUsd:result.actualCostUsd,at:stamp()});
+      return result;
+    }
+    try{
+      setPhase(together?'Agents working in parallel':'Working on '+tool);
+      const results=await Promise.all(participants.map(async p=>{
+        try{
+          const result=await requestAgent(p);
+          const item:AgentResult={id:p.id,name:p.name,result};
+          setAgentResults(prev=>[...prev,item]);logAction(p.name+' completed draft');
+          return item;
+        }catch(e){
+          const item:AgentResult={id:p.id,name:p.name,error:e instanceof Error?e.message:'Request failed.'};
+          setAgentResults(prev=>[...prev,item]);logAction(p.name+' failed: '+item.error);
+          return item;
+        }
+      }));
+      if(controller.signal.aborted)throw Error('Task stopped.');
+      const success=results.filter((x):x is AgentResult&{result:Answer}=>!!x.result);
+      if(!success.length)throw Error('No agent returned a result. '+results.map(x=>x.name+': '+x.error).join('; '));
+      let result=success[0].result;
+      let allowSave=true;
+      if(together&&success.length>1){
+        const connector=participants.find(p=>p.roles.includes('connector')&&success.some(x=>x.id===p.id))||participants.find(p=>p.id===success[0].id)!;
+        setPhase(connector.name+' is combining '+success.length+' drafts');
+        logAction('Connector: '+connector.name+' reviewing '+success.length+' drafts');
+        const peers=success.map(x=>JSON.stringify({agent:x.name,answer:x.result.answer,files:x.result.files||[]})).join('\n').slice(0,18000);
+        try{
+          result=await requestAgent(connector,peers,true);
+          logAction('Synthesis completed');
+        }catch(e){
+          if(controller.signal.aborted)throw e;
+          allowSave=false;
+          result={...result,answer:'Synthesis failed. Independent drafts are available below.\n\n'+success.map(x=>x.name+':\n'+x.result.answer).join('\n\n'),files:[]};
+          logAction('Synthesis failed; independent drafts retained');
+        }
+      }else if(together){
+        logAction('Only '+success[0].name+' answered; independent agreement not established');
+      }
+      if(controller.signal.aborted)throw Error('Task stopped.');
+      const total=history.reduce((n,x)=>n+x.tokens,0);
+      result={...result,tokens:total,tokenSource:history.every(x=>x.tokenSource==='reported')?'reported':'mixed / estimated',estimatedCostUsd:history.reduce((n,x)=>n+x.estimatedCostUsd,0),actualCostUsd:history.every(x=>x.actualCostUsd!==null)?history.reduce((n,x)=>n+(x.actualCostUsd||0),0):null};
+      setAnswer(result);
+      if(create&&allowSave){
+        const created=storeGeneratedFiles(result,targetFolder);
+        if(created.length){setPhase('Created '+created.length+' file(s)');setStatus('Saved: '+created.join(', '));}
+        else {setPhase('No valid file action returned');setStatus('The agent did not return valid file data. Retry or save the draft manually.');}
+      }else setPhase('Task complete — review result');
+    }catch(e){
+      setPhase('');setStatus(controller.signal.aborted?'Request stopped or timed out.':e instanceof Error?e.message:'Agent request failed.');
+    }finally{
+      if(history.length)setWorkspace(prev=>({...prev,history:[...history.reverse(),...prev.history].slice(0,100)}));
+      clearTimeout(timeout);setBusy(false);abortRef.current=null;
+    }
   }
   const token=driveToken&&driveToken.expiresAt>Date.now()?driveToken.token:null;
   async function driveAction(fn:(t:string)=>Promise<void>){if(!token){setStatus('Connect Google Drive first.');return;}setDriveBusy(true);try{await fn(token);}catch(e){setStatus(e instanceof Error?e.message:'Drive operation failed.');}finally{setDriveBusy(false);}}
@@ -153,14 +269,14 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
   const agentAnimation=busy?(tool==='browser'?'searching':tool==='code'||tool==='blender'||tool==='unreal'?'coding':'writing'):answer?'finishing':'idle';
   return <section className={full?'fixed inset-2 z-[70] overflow-y-auto rounded-xl border border-yellow-500/60 bg-[#080808] p-3':'rounded-2xl border border-yellow-500/30 bg-[#080808] p-3 lg:p-5'} style={{borderColor:workspace.accent+'66'}}>
     <header className="flex flex-wrap items-center justify-between gap-3 mb-4">
-      <div className="flex items-center gap-3"><Monitor size={30} style={{color:workspace.accent}}/><div><h2 className="text-xl font-bold">{workspace.displayName}</h2><p className="text-xs text-neutral-400">Private workspace · local text files · connected AI tools</p></div></div>
+      <div className="flex items-center gap-3"><Monitor size={30} style={{color:workspace.accent}}/><div><h2 className="text-xl font-bold">{workspace.displayName}</h2><p className="text-xs text-neutral-400">Private workspace · file operations · agent collaboration</p></div></div>
       <div className="flex gap-2"><button className={button} onClick={()=>setFull(v=>!v)}>{full?<Minimize2 size={15}/>:<Maximize2 size={15}/>} {full?'Restore':'Fullscreen'}</button><button className={button} onClick={()=>download('APIKs-workspace.json',JSON.stringify(workspace,null,2),'application/json')}><Download size={15}/> Backup</button></div>
     </header>
     <div className="grid gap-3 lg:grid-cols-[210px_minmax(0,1fr)_320px]">
       <aside className="rounded-xl border border-neutral-800 bg-[#101010] p-3">
         <div className="grid grid-cols-2 lg:grid-cols-1 gap-2">{apps.map(({id,name,Icon,subtitle})=><button key={id} onClick={()=>setTool(id)} className={'flex items-center gap-2 text-left rounded-lg p-2.5 border '+(tool===id?'border-yellow-500 bg-yellow-500/10':'border-neutral-800 hover:border-neutral-500')}><Icon size={20} style={{color:workspace.accent}}/><div className="min-w-0"><div className="text-xs font-semibold">{name}</div><div className="text-[10px] text-neutral-500 truncate">{subtitle}</div></div></button>)}</div>
         <div className="mt-4 border-t border-neutral-800 pt-3 text-xs text-neutral-400">Connected agents</div>
-        <div className="mt-2 space-y-2">{ready.map(p=><button key={p.id} disabled={busy} onClick={()=>{setAgent(p.id);setFolder(folders.includes(p.id)?p.id:'shared');}} className="flex w-full items-center gap-2 rounded-lg border border-neutral-800 p-2"><RobotAvatar remainingPct={p.quota.remainingPct} animation={activeAgent?.id===p.id?agentAnimation:'idle'} size={34} label={p.name}/><span className="text-xs">{p.name}</span>{activeAgent?.id===p.id&&<span className="ml-auto text-[10px] text-yellow-400">SELECTED</span>}</button>)}</div>
+        <div className="mt-2 space-y-2">{ready.map(p=><button key={p.id} disabled={busy} onClick={()=>{setTogether(false);setAgent(p.id);setFolder(folders.includes(p.id)?p.id:'shared');}} className="flex w-full items-center gap-2 rounded-lg border border-neutral-800 p-2"><RobotAvatar remainingPct={p.quota.remainingPct} animation={(together&&busy)||activeAgent?.id===p.id?agentAnimation:'idle'} size={34} label={p.name}/><span className="text-xs">{p.name}</span>{activeAgent?.id===p.id&&<span className="ml-auto text-[10px] text-yellow-400">SELECTED</span>}</button>)}</div>
       </aside>
       <main className="min-w-0 rounded-xl border border-neutral-800 bg-[#101010] overflow-hidden">
         <div className="flex items-center justify-between gap-2 border-b border-neutral-800 px-3 py-2.5"><span className="font-semibold text-sm">{toolName}</span><span className="text-xs text-neutral-500">Workspace / {folder}</span></div>
@@ -208,14 +324,23 @@ export const AIComputer:React.FC<{userId:string;providers:AIProviderConfig[];lan
       </main>
       <aside className="rounded-xl border border-neutral-800 bg-[#101010] p-3 space-y-3 min-w-0">
         <h3 className="font-semibold text-sm">AI workstation</h3>
-        <div className="flex items-center gap-3 p-3 rounded-xl border border-neutral-800 bg-[#080808]"><RobotAvatar remainingPct={activeAgent?.quota.remainingPct??null} animation={agentAnimation} hasError={!activeAgent} size={60} label={activeAgent?.name||'No agent'}/><div className="min-w-0"><div className="font-bold text-sm">{activeAgent?.name||'No connected free agent'}</div><div className="text-xs text-neutral-400">{phase||'Ready for work'}</div></div></div>
-        <label className="block text-xs text-neutral-400">Assign agent<select className={field+' mt-1'} value={activeAgent?.id||''} disabled={busy||!ready.length} onChange={e=>setAgent(e.target.value)}>{ready.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+        <div className="flex gap-2"><button type="button" className={together?button:primary} disabled={busy} onClick={()=>setTogether(false)}>Single AI</button><button type="button" className={together?primary:button} disabled={busy} onClick={()=>setTogether(true)}>Together · {ready.length}</button></div>
+        {together&&<div className="text-xs text-neutral-300">Parallel drafts, then connector synthesis. All participating providers receive the approved context.</div>}
+        <div className="flex items-center gap-3 p-3 rounded-xl border border-neutral-800 bg-[#080808]"><RobotAvatar remainingPct={activeAgent?.quota.remainingPct??null} animation={agentAnimation} hasError={!activeAgent} size={60} label={activeAgent?.name||'No agent'}/><div className="min-w-0"><div className="font-bold text-sm">{together?'Together · '+ready.length+' agents':activeAgent?.name||'No connected free agent'}</div><div className="text-xs text-neutral-400">{phase||'Ready for work'}</div></div></div>
+        <label className="block text-xs text-neutral-400">Assign agent<select className={field+' mt-1'} value={activeAgent?.id||''} disabled={busy||together||!ready.length} onChange={e=>setAgent(e.target.value)}>{ready.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
         <textarea className={field+' min-h-28'} value={task} maxLength={8000} onChange={e=>setTask(e.target.value)} placeholder="What should this agent work on?"/>
-        <div className="text-xs text-neutral-400">Context: {chosen.length} selected files · {research.length} research excerpts</div>
+        <label className="flex gap-2 text-xs text-neutral-300 items-start"><input type="checkbox" checked={autoCreate} disabled={busy} onChange={e=>setAutoCreate(e.target.checked)}/> Allow new file creation when requested</label>
+        <div className="text-xs text-neutral-400">Context: {chosen.length} approved candidates · {research.length} research excerpts</div>
+        {chosen.map(f=><div key={f.id} className="text-xs text-yellow-300 break-all">{f.folder}/{f.name} {selected.includes(f.id)?'(selected)':'(named in task)'}</div>)}
+        {unresolved.length>0&&<div className="text-xs text-red-300">Missing or ambiguous: {unresolved.join(', ')}. Select the correct file if there are duplicates.</div>}
+        {excluded>0&&<div className="text-xs text-red-300">Excluded {excluded} potentially sensitive or unsupported files.</div>}
         {chosen.length>0&&<button className={button} onClick={()=>setSelected([])}>Clear file selection</button>}
         {research.length>0&&<button className={button} onClick={()=>setResearch([])}>Clear research selection</button>}
         <div className="flex gap-2"><button className={primary} disabled={busy||!activeAgent||!task.trim()} onClick={()=>void runAgent()}><Play size={14}/> {busy?'Working…':'Run task'}</button>{busy&&<button className={button} onClick={()=>abortRef.current?.abort()}><Square size={14}/> Stop</button>}</div>
-        {answer&&<div className="space-y-2 border-t border-neutral-800 pt-3"><div className="text-xs text-yellow-400">Agent draft · {answer.tokens.toLocaleString()} tokens ({answer.tokenSource})</div><div className="text-[10px] text-neutral-400">USD {answer.estimatedCostUsd.toFixed(6)} estimated · {answer.actualCostUsd===null?'Actual unknown':'Actual USD '+answer.actualCostUsd.toFixed(6)}</div><pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black p-2 text-xs">{answer.answer}</pre><button className={primary} onClick={()=>{const target=folders.includes(answer.providerId)?answer.providerId:'shared';saveFile(answer.answer,'agent-draft-'+Date.now()+'.txt',target,null);setTool('notepad');}}><Save size={14}/> Save draft to agent folder</button><button className={button} onClick={()=>download('agent-draft.txt',answer.answer)}><Download size={14}/> Export draft</button></div>}
+        {createdFiles.length>0&&<div className="rounded-lg border border-green-500/40 bg-green-500/5 p-2 text-xs text-green-300"><b>Files created</b>{createdFiles.map(n=><div className="break-all" key={n}>{n}</div>)}</div>}
+        {together&&agentResults.length>0&&<div className="space-y-2"><h4 className="font-semibold text-xs">Agent discussion / drafts</h4>{agentResults.map(x=><details key={x.id} className="rounded-lg border border-neutral-700 p-2 text-xs"><summary className="cursor-pointer">{x.name} · {x.result?'Completed':'Error'}</summary><pre className="whitespace-pre-wrap break-words max-h-60 overflow-auto mt-2">{x.result?.answer||x.error}</pre>{x.result?.files?.map(f=><div key={f.name} className="text-yellow-300">{f.name} · proposed</div>)}</details>)}</div>}
+        {activity.length>0&&<div className="border border-neutral-800 rounded-lg p-2 max-h-40 overflow-auto text-[11px] text-neutral-400"><b className="text-yellow-300">Computer activity</b>{activity.map((line,i)=><div key={i} className="break-words mt-1">{line}</div>)}</div>}
+        {answer&&<div className="space-y-2 border-t border-neutral-800 pt-3"><div className="text-xs text-yellow-400">{together?'Together result':'Agent result'} · {answer.tokens.toLocaleString()} tokens ({answer.tokenSource})</div><div className="text-[10px] text-neutral-400">USD {answer.estimatedCostUsd.toFixed(6)} estimated · {answer.actualCostUsd===null?'Actual unknown':'Actual USD '+answer.actualCostUsd.toFixed(6)}</div><pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black p-2 text-xs">{answer.answer}</pre><button className={primary} onClick={()=>{const target=together?'shared':folders.includes(answer.providerId)?answer.providerId:'shared';saveFile(answer.answer,'agent-draft-'+Date.now()+'.txt',target,null);setTool('notepad');}}><Save size={14}/> Save draft to agent folder</button><button className={button} onClick={()=>download('agent-draft.txt',answer.answer)}><Download size={14}/> Export draft</button></div>}
         <div className="border-t border-neutral-800 pt-3 text-xs text-neutral-400">Workspace history · {workspace.history.length} tasks · {historyTotal.toLocaleString()} known/estimated tokens</div>
         {workspace.history.slice(0,5).map(h=><div key={h.id} className="text-xs rounded-lg bg-[#080808] p-2"><span className="text-yellow-400">{h.agent}</span> · {h.tokens} tokens<div className="text-neutral-400 truncate">{h.task}</div></div>)}
       </aside>
