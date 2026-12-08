@@ -69,6 +69,7 @@ import {
 } from './firebase/client';
 import type {
   AgentRuntimeState,
+  AgentRoleId,
   AIProviderConfig,
   ChatAttachment,
   ChatConversation,
@@ -197,7 +198,9 @@ export default function App() {
   const [isRecording, setIsRecording] = useState(false);
 
   // Runtime Orchestration State
-  const [activeTab, setActiveTab] = useState<ResponseTabId>('council');
+  const [activeTab, setActiveTab] = useState<ResponseTabId>('final');
+  const [chatExpanded, setChatExpanded] = useState(false);
+  const [roleOverrides, setRoleOverrides] = useState<Record<string, AgentRoleId[]>>({});
   const [isRunning, setIsRunning] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [streamingText, setStreamingText] = useState('');
@@ -224,6 +227,29 @@ export default function App() {
   // UI Drawers & Modals
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [inspectedAgent, setInspectedAgent] = useState<AIProviderConfig | null>(null);
+  useEffect(() => {
+    try {
+      const raw = user ? localStorage.getItem('apiks.roles.' + user.uid) : null;
+      const parsed = raw ? JSON.parse(raw) : {};
+      setRoleOverrides(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+    } catch { setRoleOverrides({}); }
+  }, [user?.uid]);
+  const displayedProviders = useMemo(() => providers.map(p => ({
+    ...p, roles: Array.isArray(roleOverrides[p.id]) ? roleOverrides[p.id] : p.roles
+  })), [providers, roleOverrides]);
+  const saveRoles = (id: string, roles: AgentRoleId[]) => {
+    if (!user || isRunning) return;
+    const valid = roles.filter(r => CORE_ROLES.some(def => def.id === r));
+    const next = {...roleOverrides, [id]: [...new Set(valid)]};
+    setRoleOverrides(next);
+    try { localStorage.setItem('apiks.roles.' + user.uid, JSON.stringify(next)); } catch {}
+  };
+  useEffect(() => {
+    if (!chatExpanded) return;
+    const close = (e: KeyboardEvent) => { if(e.key === 'Escape') setChatExpanded(false); };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [chatExpanded]);
   const [showNotifications, setShowNotifications] = useState(false);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [notifications, setNotifications] = useState<Array<{ id: string; text: string; time: string }>>([
@@ -480,8 +506,9 @@ export default function App() {
     setStreamingText('');
     setLiveCouncil([]);
     setLiveTasks([]);
-    setRuntimeMap({});
-
+    setActiveTab('final');
+    setRuntimeMap(Object.fromEntries(displayedProviders.filter(p => isProviderAvailable(p) && p.capabilities.isFreeTier).map(p => [p.id, {providerId:p.id, animation:'waiting' as const, currentTask:'Waiting for backend',progress:0,responseTimeMs:0,connected:true}])));
+    
     const targetChat = activeChat || INITIAL_CHATS[0];
     const userMsg: ChatMessage = {
       id: `msg-u-${Date.now()}`,
@@ -526,6 +553,7 @@ export default function App() {
           responseLanguage: resolvedResponseLang,
           schoolGrade,
           schoolStyle,
+          roleOverrides,
           attachments: userMsg.attachments?.map((a) => ({
             name: a.name,
             mimeType: a.mimeType,
@@ -546,7 +574,7 @@ export default function App() {
           } catch {
             // Keep plain-text responses; strip HTML from platform error pages.
           }
-          serverDetail = serverDetail.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 900);
+          serverDetail = serverDetail.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 900);
           if (!serverDetail) {
             serverDetail = res.ok
               ? 'The server returned a successful status but did not provide a readable event stream.'
@@ -692,7 +720,7 @@ export default function App() {
                 currentTask: payload.currentTask,
                 progress: payload.progress,
                 responseTimeMs: payload.responseTimeMs,
-                connected: true,
+                connected: payload.connected !== false && payload.animation !== 'losing_connection',
               },
             }));
           } else if (eventType === 'network_particle') {
@@ -1254,9 +1282,9 @@ export default function App() {
             </aside>
 
             {/* CENTRAL AREA */}
-            <main className="space-y-3.5 min-w-0">
-              <CoreNetworkHub
-                providers={providers}
+            <main className={chatExpanded ? "fixed inset-3 z-[60] bg-[#090909] border border-[#FFD600]/40 rounded-2xl p-4 flex flex-col gap-3 overflow-hidden shadow-2xl" : "space-y-3.5 min-w-0"}>
+              {!chatExpanded && <CoreNetworkHub
+                providers={displayedProviders}
                 runtimeMap={runtimeMap}
                 particles={particles}
                 isRunning={isRunning}
@@ -1264,11 +1292,15 @@ export default function App() {
                 isDemo={siteConfig.demoMode}
                 onInspectAgent={(p) => setInspectedAgent(p)}
                 t={t}
-              />
+              />}
 
               <ResponseTabs
                 activeTab={activeTab}
                 onTabChange={setActiveTab}
+                messages={activeChat?.messages || []}
+                chatId={activeChatId}
+                expanded={chatExpanded}
+                onExpand={() => setChatExpanded(v => !v)}
                 streamingText={streamingText}
                 lastAssistantMessage={lastAssistantMessage}
                 liveCouncil={liveCouncil}
@@ -1317,7 +1349,7 @@ export default function App() {
               {/* Bottom Chat Composer */}
               <form
                 onSubmit={handleSubmit}
-                className="rounded-[22px] apple-glass-gold p-2.5 space-y-2"
+                className="rounded-[22px] apple-glass-gold p-2.5 space-y-2 shrink-0"
               >
                 {attachments.length > 0 && (
                   <div className="flex flex-wrap gap-2 px-1">
@@ -1537,7 +1569,8 @@ export default function App() {
                 </h3>
                 <div className="space-y-2">
                   {providers.map((p) => {
-                    const available = isProviderAvailable(p);
+                    const failed = runtimeMap[p.id]?.animation === 'losing_connection';
+                    const available = isProviderAvailable(p) && !failed;
                     const pct = p.quota.remainingPct;
                     const barColor = !available
                       ? 'bg-[#FF453A]/75'
@@ -1552,7 +1585,7 @@ export default function App() {
                       ? 'ERR'
                       : p.quota.rpdLimit > 0 && pct !== null
                         ? `${pct}%`
-                        : 'LIVE';
+                        : p.stats.successfulTasks > 0 ? 'OK' : 'SET';
                     const barWidth = !available ? 100 : pct === null ? 100 : pct;
                     return (
                       <button
@@ -1591,7 +1624,7 @@ export default function App() {
       </footer>
 
       {/* Agent Inspector Modal */}
-      <AgentInspectorModal provider={inspectedAgent} onClose={() => setInspectedAgent(null)} />
+      <AgentInspectorModal provider={displayedProviders.find(p => p.id === inspectedAgent?.id) || null} runtime={inspectedAgent ? runtimeMap[inspectedAgent.id] : undefined} onClose={() => setInspectedAgent(null)} canEdit={!!user && !isRunning} onSaveRoles={saveRoles} />
 
       {/* Account & Visual Preferences Modal */}
       {showAccountModal && (
