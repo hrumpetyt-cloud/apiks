@@ -75,6 +75,8 @@ export const RobotAvatar: React.FC<RobotAvatarProps> = ({
         ? 'animate-robot-pulse'
         : 'animate-robot-float';
 
+  const walking = !isOffline && ['receiving_task','sending_task','communicating','connecting_results','waiting'].includes(animation);
+  const toolActive = !isOffline && ['coding','writing','checking_info','searching','thinking','reading','debating'].includes(animation);
   const renderEyes = () => {
     if (isOffline) {
       return (
@@ -150,11 +152,21 @@ export const RobotAvatar: React.FC<RobotAvatarProps> = ({
 
   return (
     <div
-      className={`relative inline-flex items-center justify-center shrink-0 ${motionClass}`}
+      className={`relative inline-flex items-center justify-center shrink-0 ${motionClass} ${walking ? 'apiks-walk' : ''} ${toolActive ? 'apiks-tool' : ''}`}
       style={{ width: size, height: size }}
       aria-label={`${label} avatar (${isOffline ? 'offline' : animation})`}
     >
-      <svg viewBox="0 0 64 64" width={size} height={size} fill="none">
+      <svg viewBox="-4 -2 72 70" width={size} height={size} fill="none">
+        <g className="apiks-arm-l"><path d="M16 43 L9 49 L5 47" stroke={strokeColor} strokeWidth="2.8" strokeLinecap="round"/></g>
+        <g className="apiks-arm-r"><path d="M48 43 L55 49 L59 46" stroke={strokeColor} strokeWidth="2.8" strokeLinecap="round"/>
+          {toolActive && <g stroke={eyeColor} strokeWidth="2" strokeLinecap="round">
+            {animation === 'checking_info' || animation === 'searching' ? <><circle cx="60" cy="39" r="5"/><path d="M57 43 L54 47"/></> :
+            animation === 'coding' || animation === 'writing' ? <><rect x="51" y="34" width="13" height="9" rx="1" fill="#121212"/><path d="M54 37 L56 39 L54 41 M61 37 L59 39 L61 41"/></> :
+            <><rect x="52" y="33" width="12" height="13" rx="2" fill="#121212"/><path d="M55 36 H61 M55 39 H61 M55 42 H59"/></>}
+          </g>}
+        </g>
+        <g className="apiks-leg-l"><path d="M26 56 L23 62 H18" stroke={strokeColor} strokeWidth="3" strokeLinecap="round"/></g>
+        <g className="apiks-leg-r"><path d="M38 56 L41 62 H46" stroke={strokeColor} strokeWidth="3" strokeLinecap="round"/></g>
         {/* Antenna */}
         <line x1="32" y1="5" x2="32" y2="12" stroke={strokeColor} strokeWidth="2.6" strokeLinecap="round" />
         <circle
