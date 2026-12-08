@@ -1,4 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
 import type { AIProviderConfig } from '../src/types/apiks';
 import { validateCustomEndpointUrl } from '../src/core/logic';
 import { secretVault } from './secretVault';
@@ -16,13 +15,6 @@ export interface AdapterCallResult {
   latencyMs: number;
   estimatedCostUsd: number;
 }
-
-const GEMINI_4_MODELS = new Set([
-  'gemini-4-hydrogen',
-  'gemini-4-neon',
-  'gemini-4-argon',
-  'gemini-4-carbon',
-]);
 
 async function withBackoff<T>(fn: () => Promise<T>, retries = 2, signal?: AbortSignal): Promise<T> {
   let lastError: unknown;
@@ -53,34 +45,24 @@ export async function callProviderAdapter(input: AdapterCallInput): Promise<Adap
   const start = Date.now();
 
   if (provider.protocol === 'gemini') {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
     const model = provider.modelId || 'gemini-2.5-flash-lite';
-    const response = await withBackoff(
-      () =>
-        ai.models.generateContent({
-          model,
-          contents: userPrompt,
-          config: {
-            systemInstruction: systemPrompt,
-            maxOutputTokens: 1024,
-            ...(GEMINI_4_MODELS.has(model) ? {} : {}),
-          },
-        }),
-      0,
-      signal
-    ).catch(() => { throw new Error('Gemini request failed; check model availability, quota, and API key in the provider dashboard.'); });
-    const text = response.text ?? '';
-    const latencyMs = Date.now() - start;
-    const approxTokens = Math.max(20, Math.round((userPrompt.length + text.length) / 4));
-    const estimatedCostUsd = (approxTokens / 1000) * provider.capabilities.costPer1kTokensUsd;
-    return { text, tokensUsed: approxTokens, latencyMs, estimatedCostUsd };
+    if (!/^[a-zA-Z0-9._-]+$/.test(model)) throw new Error('Invalid Gemini model ID');
+    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: { maxOutputTokens: 1024, ...(model.startsWith('gemini-2.5-flash') ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
+      }),
+      signal,
+    });
+    if (!resp.ok) throw new Error('Gemini HTTP ' + resp.status + ': provider rejected request');
+    const result = await resp.json() as { candidates?: Array<{ content?: { parts?: Array<{text?:string;thought?:boolean}> } }>; usageMetadata?: {totalTokenCount?:number} };
+    const text = result.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text || '').join('') || '';
+    const tokensUsed = result.usageMetadata?.totalTokenCount ?? Math.max(20, Math.round((userPrompt.length + text.length) / 4));
+    return { text, tokensUsed, latencyMs: Date.now() - start, estimatedCostUsd: (tokensUsed / 1000) * provider.capabilities.costPer1kTokensUsd };
   }
 
   // Validate endpoint against SSRF before any external fetch
