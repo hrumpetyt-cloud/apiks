@@ -47,6 +47,7 @@ export const AgentInspectorModal: React.FC<{
   React.useEffect(() => { setDraft(provider?.roles || []); }, [provider?.id, provider?.roles.join(',')]);
   if (!provider) return null;
   const failed = runtime?.animation === 'losing_connection';
+  const readyToRetry=runtime?.animation==='idle'&&!runtime.connected;
   const available = isProviderAvailable(provider) && !failed;
   const missingKey = !provider.hasSecret;
   return (
@@ -77,7 +78,7 @@ export const AgentInspectorModal: React.FC<{
                       : 'bg-[#FF3030]/15 text-[#FF453A]'
                   }`}
                 >
-                  {failed ? 'REQUEST FAILED' : available ? provider.stats.successfulTasks > 0 ? 'VERIFIED RESPONSE' : 'KEY CONFIGURED' : missingKey ? 'NO API KEY' : 'OFFLINE'}
+                  {runtime?.retryAt?'COOLDOWN':failed?'REQUEST FAILED':readyToRetry?'READY TO RETRY':available?provider.stats.successfulTasks>0?'RESPONSE RECEIVED':'KEY CONFIGURED':missingKey?'NO API KEY':'OFFLINE'}
                 </span>
               </div>
               <p className="text-xs font-mono text-neutral-400 mt-0.5">
@@ -95,7 +96,7 @@ export const AgentInspectorModal: React.FC<{
           </button>
         </div>
 
-        {failed && <div role="alert" className="rounded-xl border border-red-500/40 bg-red-950/30 p-3 text-xs text-red-300">{runtime?.currentTask || 'Provider request failed.'}</div>}
+        {failed && <div role="alert" className="rounded-xl border border-red-500/40 bg-red-950/30 p-3 text-xs text-red-300">{runtime?.currentTask || 'Provider request failed.'}{runtime?.retryAt ? ' · Retry after '+new Date(runtime.retryAt).toLocaleTimeString() : ''}</div>}
         {missingKey && (
           <div className="rounded-xl border border-[#FF453A]/40 bg-[#FF453A]/10 p-3 text-xs text-[#FF8A8A]">
             API key is not connected for <strong>{provider.name}</strong> ({provider.secretRef}). Configure it in server environment variables or <strong>/admin</strong> to activate this agent.
@@ -120,7 +121,7 @@ export const AgentInspectorModal: React.FC<{
             </div>
           </div>
           <div className="rounded-xl bg-black/50 border border-white/[0.08] p-2.5">
-            <div className="text-neutral-400">TPD</div>
+            <div className="text-neutral-400">Tracked tokens today</div>
             <div className="font-mono tabular-nums text-white font-semibold mt-0.5">
               {provider.quota.tpdLimit > 0
                 ? `${provider.quota.tpdUsed.toLocaleString()} / ${provider.quota.tpdLimit.toLocaleString()}`
@@ -128,7 +129,7 @@ export const AgentInspectorModal: React.FC<{
             </div>
           </div>
           <div className="rounded-xl bg-black/50 border border-white/[0.08] p-2.5">
-            <div className="text-neutral-400">Monthly Spend</div>
+            <div className="text-neutral-400">Monthly estimate</div>
             <div className="font-mono tabular-nums text-[#FFD600] font-semibold mt-0.5">
               ${provider.quota.monthlySpentUsd.toFixed(2)}
               {provider.quota.monthlyBudgetUsd > 0 ? ` / $${provider.quota.monthlyBudgetUsd.toFixed(2)}` : ''}
