@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -6,6 +6,9 @@ import rehypeKatex from 'rehype-katex';
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  Maximize2,
+  Minimize2,
   Check,
   CheckCircle2,
   Code2,
@@ -31,6 +34,10 @@ export type ResponseTabId = 'final' | 'council' | 'activity' | 'summary';
 
 interface ResponseTabsProps {
   activeTab: ResponseTabId;
+  messages: ChatMessage[];
+  chatId: string;
+  expanded: boolean;
+  onExpand: () => void;
   onTabChange: (tab: ResponseTabId) => void;
   streamingText: string;
   lastAssistantMessage?: ChatMessage;
@@ -48,6 +55,10 @@ interface ResponseTabsProps {
 
 export const ResponseTabs: React.FC<ResponseTabsProps> = ({
   activeTab,
+  messages,
+  chatId,
+  expanded,
+  onExpand,
   onTabChange,
   streamingText,
   lastAssistantMessage,
@@ -63,6 +74,9 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
   t,
 }) => {
   const [copied, setCopied] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef(true);
+  const [showBottom, setShowBottom] = useState(false);
 
   const answerText = isRunning
     ? streamingText
@@ -76,6 +90,15 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
   const tasks = isRunning ? liveTasks : summary?.tasks || liveTasks;
   const isDemo = Boolean(summary?.isDemo ?? councilMessages[0]?.isDemo);
 
+  const jumpBottom = () => {
+    if(contentRef.current) contentRef.current.scrollTop = contentRef.current.scrollHeight;
+    followRef.current = true;
+    setShowBottom(false);
+  };
+  useEffect(() => { followRef.current = true; jumpBottom(); }, [chatId, activeTab, expanded]);
+  useEffect(() => {
+    if (followRef.current) jumpBottom();
+  }, [messages.length, streamingText, councilMessages.length, tasks.length]);
   const handleCopy = async () => {
     if (!answerText) return;
     await navigator.clipboard.writeText(answerText);
@@ -91,7 +114,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
   ];
 
   return (
-    <section className="rounded-[24px] apple-glass overflow-hidden">
+    <section className={"rounded-[24px] apple-glass overflow-hidden flex flex-col relative " + (expanded ? "flex-1 min-h-0" : "")}>
       {/* 4-Tab Bar */}
       <div
         role="tablist"
@@ -120,6 +143,9 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
         })}
 
         <div className="ml-auto flex items-center gap-2 pr-2 text-xs font-mono">
+          <button type="button" onClick={onExpand} title={expanded ? 'Collapse (Esc)' : 'Expand chat'} aria-label={expanded ? 'Collapse chat' : 'Expand chat'} className="p-2 rounded-lg border border-neutral-700 text-[#FFD600] hover:bg-[#FFD600]/10">
+            {expanded ? <Minimize2 size={16}/> : <Maximize2 size={16}/>}
+          </button>
           {isDemo && (
             <span className="px-2.5 py-0.5 rounded-full bg-[#FFD600]/15 text-[#FFD600] border border-[#FFD600]/30">
               DEMO
@@ -129,9 +155,13 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
       </div>
 
       {/* Tab Content */}
-      <div className="p-4 min-h-[176px] max-h-[380px] overflow-y-auto">
+      <div ref={contentRef} onScroll={() => {const e=contentRef.current;if(e){const near=e.scrollHeight-e.scrollTop-e.clientHeight<60;followRef.current=near;setShowBottom(!near);}}} className={"p-4 min-h-[176px] overflow-y-auto overscroll-contain " + (expanded ? "flex-1 min-h-0" : "max-h-[55vh]")}>
         {activeTab === 'final' && (
           <div className="space-y-4">
+            {messages.filter(m => isRunning || m.id !== lastAssistantMessage?.id).map(m => <article key={m.id} className={'rounded-xl border p-3 break-words ' + (m.role === 'user' ? 'ml-6 bg-[#FFD600]/10 border-[#FFD600]/20' : 'mr-6 bg-[#101012] border-neutral-800')}>
+              <div className="mb-2 text-[10px] uppercase tracking-wider text-neutral-400">{m.role === 'user' ? 'You' : m.role === 'assistant' ? "APIK's" : 'System'}</div>
+              <div className="prose prose-invert prose-sm max-w-none overflow-x-auto"><ReactMarkdown remarkPlugins={[remarkGfm,remarkMath]} rehypePlugins={[rehypeKatex]}>{m.content}</ReactMarkdown></div>
+            </article>)}
             {!answerText ? (
               <div className="text-center py-10 space-y-2">
                 <p className="text-sm text-neutral-300 font-medium">
@@ -148,7 +178,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                     const isApiError =
                       !isRunning &&
                       (summary?.activeAgentCount === 0 ||
-                        answerText.startsWith('### API Error') ||
+                        /^(###\s*)?(API ?Error|Backend error|Sign-in required)/i.test(answerText) ||
                         summary?.warnings?.some((w) => w.includes('API Error')));
                     return isApiError ? (
                       <div className="flex items-center gap-2 text-xs text-[#FF6B6B] font-semibold">
@@ -158,7 +188,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                     ) : (
                       <div className="flex items-center gap-2 text-xs text-neutral-400">
                         <CheckCircle2 className="w-4 h-4 text-[#35D96B]" />
-                        <span>{isRunning ? 'Streaming verified synthesis...' : 'Verified synthesis ready'}</span>
+                        <span>{isRunning ? 'Receiving response...' : 'Response ready'}</span>
                       </div>
                     );
                   })()}
@@ -362,7 +392,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                   <div className="rounded-xl bg-[#0D0D0D] border border-neutral-800 p-3">
                     <div className="text-neutral-400">Actual Reported Cost</div>
                     <div className="font-mono tabular-nums text-base font-bold text-white mt-1">
-                      {summary.actualCostUsd === null ? 'UNKNOWN (Demo)' : `$${summary.actualCostUsd.toFixed(4)}`}
+                      {summary.actualCostUsd === null ? 'Unknown' : `$${summary.actualCostUsd.toFixed(4)}`}
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#0D0D0D] border border-neutral-800 p-3">
@@ -386,6 +416,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
           </div>
         )}
       </div>
+      {showBottom && <button type="button" onClick={jumpBottom} title="Scroll to latest message" className="absolute right-4 bottom-4 rounded-full bg-[#FFD600] text-black shadow-lg p-2.5"><ArrowDown size={18}/></button>}
     </section>
   );
 };
