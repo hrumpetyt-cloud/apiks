@@ -1,8 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import {
+  createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   type User,
@@ -126,6 +129,24 @@ export async function signInWithGoogle() {
   } finally {
     isSigningIn = false;
   }
+}
+
+export async function registerWithEmailPassword(email: string, password: string): Promise<void> {
+  const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  await sendEmailVerification(credential.user);
+  await signOut(auth);
+}
+
+export async function signInWithEmailPassword(email: string, password: string) {
+  const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
+  await credential.user.reload();
+  if (!credential.user.emailVerified) {
+    await sendEmailVerification(credential.user).catch(() => undefined);
+    await signOut(auth);
+    throw new Error('Please verify your email using the link we sent, then sign in again.');
+  }
+  await credential.user.getIdToken(true);
+  return credential;
 }
 
 export function getDriveAccessToken(): string | null {
