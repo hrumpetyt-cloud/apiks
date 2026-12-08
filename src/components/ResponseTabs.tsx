@@ -407,43 +407,7 @@ export const ResponseTabs: React.FC<ResponseTabsProps> = ({
                 {summary.usage&&summary.usage.length>0&&<div className="rounded-xl border border-neutral-800 bg-[#0D0D0D] p-3 space-y-2 overflow-x-auto">
                   <div className="font-semibold text-[#FFD600]">Provider usage · {summary.usage.length} attempts</div>
                   <table className="w-full text-left text-xs"><thead className="text-neutral-400"><tr><th>Agent / model</th><th>Tokens</th><th>Est. USD</th><th>Reported USD</th><th>Result</th></tr></thead><tbody>
-                  {summary.usage.map((u,i)=><tr key={i} className="border-t border-neutral-800"><td className="py-2 pr-2">{u.providerName}<div className="text-[10px] text-neutral-500 break-all">{u.model}</div></td><td>{u.tokens===null?'Unknown':u.tokens.toLocaleString()+(u.tokenSource==='estimated'?' est.':'')}{u.inputTokens!==undefined&&<div className="text-[10px] text-neutral-500">{u.inputTokens} in / {u.outputTokens??'—'} out</div>}</td><td>{u.estimatedCostUsd===null?'—':'
-                  <div>Mode: <strong className="text-white">{summary.mode}</strong> · Effort: <strong className="text-white uppercase">{summary.effort}</strong> · Strategy: <strong className="text-white">{summary.budgetStrategy}</strong></div>
-                  <div>Active Agents: <strong>{summary.activeAgentCount}</strong> · Disagreements Resolved: <strong>{summary.disagreementsResolved}</strong> · Redistributed Tasks: <strong>{summary.redistributedTasks}</strong></div>
-                  {summary.warnings.length > 0 && (
-                    <div className="text-[#FF3030] pt-1">
-                      Warnings: {summary.warnings.join(' | ')}
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-      {showBottom && <button type="button" onClick={jumpBottom} title="Scroll to latest message" className="absolute right-4 bottom-4 rounded-full bg-[#FFD600] text-black shadow-lg p-2.5"><ArrowDown size={18}/></button>}
-    </section>
-  );
-};
-+u.estimatedCostUsd.toFixed(6)}</td><td>{u.actualCostUsd===null?'Unknown':'
-                  <div>Mode: <strong className="text-white">{summary.mode}</strong> · Effort: <strong className="text-white uppercase">{summary.effort}</strong> · Strategy: <strong className="text-white">{summary.budgetStrategy}</strong></div>
-                  <div>Active Agents: <strong>{summary.activeAgentCount}</strong> · Disagreements Resolved: <strong>{summary.disagreementsResolved}</strong> · Redistributed Tasks: <strong>{summary.redistributedTasks}</strong></div>
-                  {summary.warnings.length > 0 && (
-                    <div className="text-[#FF3030] pt-1">
-                      Warnings: {summary.warnings.join(' | ')}
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-      {showBottom && <button type="button" onClick={jumpBottom} title="Scroll to latest message" className="absolute right-4 bottom-4 rounded-full bg-[#FFD600] text-black shadow-lg p-2.5"><ArrowDown size={18}/></button>}
-    </section>
-  );
-};
-+u.actualCostUsd.toFixed(6)}</td><td className={u.status==='success'?'text-green-400':'text-red-400'}>{u.status==='success'?'OK':u.error||'Failed'}</td></tr>)}
+                  {summary.usage.map((u,i)=><tr key={i} className="border-t border-neutral-800"><td className="py-2 pr-2">{u.providerName}<div className="text-[10px] text-neutral-500 break-all">{u.model}</div></td><td>{u.tokens===null?'Unknown':u.tokens.toLocaleString()+(u.tokenSource==='estimated'?' est.':'')}{u.inputTokens!==undefined&&<div className="text-[10px] text-neutral-500">{u.inputTokens} in / {u.outputTokens??'—'} out</div>}</td><td>{u.estimatedCostUsd===null?'—':u.estimatedCostUsd.toFixed(6)}</td><td>{u.actualCostUsd===null?'Unknown':u.actualCostUsd.toFixed(6)}</td><td className={u.status==='success'?'text-green-400':'text-red-400'}>{u.status==='success'?'OK':u.error||'Failed'}</td></tr>)}
                   </tbody></table>
                   <div className="text-neutral-500 text-[10px]">Free-tier cost is an estimate unless reported by the provider. Failed or cancelled requests may have unreported token usage.</div>
                 </div>}
