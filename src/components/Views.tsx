@@ -643,7 +643,7 @@ export const StatisticsView: React.FC<{
     <div className="space-y-5">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-neutral-800 bg-[#141414] p-4">
-          <div className="text-xs text-neutral-400">Cumulative Tokens</div>
+          <div className="text-xs text-neutral-400">Tracked tokens (known + est.)</div>
           <div className="font-mono tabular-nums text-2xl font-bold text-white mt-1">
             {totalTokens.toLocaleString()}
           </div>
@@ -727,7 +727,7 @@ export const StatisticsView: React.FC<{
       <div className="rounded-2xl border border-neutral-800 bg-[#141414] p-4 flex items-center gap-2 text-xs text-neutral-400">
         <Activity className="w-4 h-4 text-[#FFD600] shrink-0" />
         <span>
-          Routing engine uses measured reliability, latency, remaining quota, and budget strategy without assuming a disagreeing model is wrong.
+          Usage is calculated from available saved chat results, not account-wide billing or quota records. Unreported token usage and actual charges may differ. Check the provider dashboard for authoritative limits.
         </span>
       </div>
     </div>
